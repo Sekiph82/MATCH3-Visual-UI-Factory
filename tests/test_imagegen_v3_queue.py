@@ -49,6 +49,7 @@ def req(profile="Coral_Rescue", key="tile.shell", prompt="ocean shell tile", **k
 class FakeProvider:
     """Scripted provider: each script item is bytes, an exception, or a callable."""
     provider_id = "fake_offline"
+    test_only_auto_retry = True  # fakes only; the real adapter never sets this
 
     def __init__(self, script=None, preflight_error=None):
         self.script = list(script or [])
@@ -424,8 +425,12 @@ class ApprovedAssetProtectionTests(QueueTestBase):
         path = self.queue.output_path("Coral_Rescue", "tile.shell", job["request_hash"])
         path.parent.mkdir(parents=True)
         path.write_bytes(b"owner file")
-        summary = self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Coral_Rescue")
-        self.assertEqual(summary["failed"], 1)
+        fake = FakeProvider()
+        summary = self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
+        self.assertEqual((summary["needs_review"], fake.calls), (1, []))
+        row = self.queue.get(job["request_hash"])
+        self.assertEqual((row["status"], row["attempts"], row["last_error"]),
+                         ("NEEDS_REVIEW", 0, "DRAFT_PATH_OCCUPIED"))
         self.assertEqual(path.read_bytes(), b"owner file")
 
 
@@ -526,7 +531,7 @@ class HardeningTests(QueueTestBase):
         seen = []
         p = CodexCliProvider(which=which_only("codex.exe"), base_env={"PATH": "x"},
                              runner=fake_cli(exec_rc=1, write_png=False, seen=seen,
-                                             exec_out="You've hit your usage limit. "
+                                             exec_err="You've hit your usage limit. "
                                                       "Try again in 2 hours."))
         a = queue.enqueue(req(key="tile.a", width=1024, height=1024), catalog=self.catalog,
                           route_profile="Coral_Rescue")
@@ -680,8 +685,90 @@ class HardeningTests(QueueTestBase):
         self.assertEqual(self.queue.get(job["request_hash"])["last_error"], "SIZE_NOT_NATIVE")
 
 
+class RealProviderLike(FakeProvider):
+    """Fake that behaves like the real adapter: no automatic retry flag."""
+    test_only_auto_retry = False
+
+
+class HardeningTwoTests(QueueTestBase):
+    """Follow-up hardening on ac9ce52: no auto-retry for real providers, occupied paths."""
+
+    def _run(self, provider):
+        return self.queue.run(provider, catalog=self.catalog, route_profile="Coral_Rescue")
+
+    def test_real_adapter_never_sets_auto_retry(self):
+        self.assertIsNot(getattr(CodexCliProvider, "test_only_auto_retry", False), True)
+
+    def test_invalid_png_from_real_provider_goes_to_review_and_halts(self):
+        cases = [(dict(), png(8, 8), "wrong size"),
+                 (dict(require_alpha=True), png(alpha=255), "opaque"),
+                 (dict(), b"not a png", "garbage")]
+        for extra, bad, label in cases:
+            with self.subTest(label):
+                queue = ImageGenQueue(self.base / ("q-" + label.replace(" ", "")),
+                                      allowed_sizes=TEST_SIZES).init()
+                a = queue.enqueue(req(key="tile.a", **extra), catalog=self.catalog,
+                                  route_profile="Coral_Rescue", max_attempts=3)
+                b = queue.enqueue(req(key="tile.b"), catalog=self.catalog,
+                                  route_profile="Coral_Rescue")
+                fake = RealProviderLike([bad])
+                summary = queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
+                self.assertEqual(len(fake.calls), 1)  # no automatic retry
+                self.assertEqual((summary["stopped_reason"], summary["needs_review"]),
+                                 ("PROVIDER_OUTPUT_INVALID", 1))
+                row = queue.get(a["request_hash"])
+                self.assertEqual((row["status"], row["attempts"], row["last_error"]),
+                                 ("NEEDS_REVIEW", 1, "PROVIDER_OUTPUT_INVALID"))
+                self.assertEqual(queue.get(b["request_hash"])["attempts"], 0)
+                self.assertFalse(any(queue.drafts.rglob("*.png")))
+
+    def test_transient_error_from_real_provider_is_not_auto_retried(self):
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue",
+                                 max_attempts=3)
+        fake = RealProviderLike([ProviderTransientError("x")])
+        summary = self._run(fake)
+        self.assertEqual((len(fake.calls), summary["stopped_reason"]), (1, "PROVIDER_TRANSIENT"))
+        self.assertEqual(self.queue.get(job["request_hash"])["status"], "NEEDS_REVIEW")
+
+    def test_requeue_refused_while_foreign_file_on_disk(self):
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
+        with self.assertRaises(KeyboardInterrupt):
+            self._run(FakeProvider([KeyboardInterrupt()]))
+        path = self.queue.output_path("Coral_Rescue", "tile.shell", job["request_hash"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"foreign")
+        self._run(FakeProvider())
+        self.assertEqual(self.queue.get(job["request_hash"])["status"], "NEEDS_REVIEW")
+        with self.assertRaises(QueueError):
+            self.queue.requeue(job["request_hash"], reason="retry it", catalog=self.catalog)
+        self.assertEqual(self.queue.requeue_audit(job["request_hash"]), [])
+        self.assertEqual(path.read_bytes(), b"foreign")
+        # Owner moves the file aside: requeue and generation now proceed.
+        path.rename(self.base / "moved-aside.png")
+        self.queue.requeue(job["request_hash"], reason="moved file aside", catalog=self.catalog)
+        fake = FakeProvider()
+        self.assertEqual(self._run(fake)["generated"], 1)
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_file_appearing_after_requeue_refused_before_provider_call(self):
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue",
+                                 max_attempts=1)
+        self._run(FakeProvider([ProviderTransientError("x")]))
+        self.queue.requeue(job["request_hash"], reason="retry it", catalog=self.catalog)
+        path = self.queue.output_path("Coral_Rescue", "tile.shell", job["request_hash"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"late foreign")
+        fake = FakeProvider()
+        summary = self._run(fake)
+        self.assertEqual((fake.calls, summary["needs_review"]), ([], 1))
+        row = self.queue.get(job["request_hash"])
+        self.assertEqual((row["status"], row["attempts"], row["last_error"]),
+                         ("NEEDS_REVIEW", 0, "DRAFT_PATH_OCCUPIED"))
+        self.assertEqual(path.read_bytes(), b"late foreign")
+
+
 def fake_cli(login="Logged in using ChatGPT", exec_rc=0, exec_out="{}", write_png=True,
-             seen=None):
+             seen=None, exec_err=""):
     def runner(args, stdin, env, timeout):
         if seen is not None:
             seen.append((list(args), stdin, dict(env)))
@@ -690,7 +777,7 @@ def fake_cli(login="Logged in using ChatGPT", exec_rc=0, exec_out="{}", write_pn
         work = Path(args[args.index("-C") + 1])
         if write_png:
             (work / "result.png").write_bytes(png())
-        return RunResult(exec_rc, exec_out)
+        return RunResult(exec_rc, exec_out, exec_err)
     return runner
 
 
@@ -760,6 +847,11 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertIn("exec", exec_args)
         self.assertIn(b"Coral_Rescue", stdin)
 
+    @staticmethod
+    def _channels(text):
+        """JSON events belong on stdout; plain CLI diagnostics arrive on stderr."""
+        return (text, "") if text.lstrip().startswith("{") else ("{}", text)
+
     def test_quota_auth_and_unrecognised_failures_classified(self):
         cases = [("ERROR: You've hit your usage limit. " + SECRET, QuotaExhaustedError),
                  ("Error: HTTP 429 Too Many Requests", QuotaExhaustedError),
@@ -772,8 +864,10 @@ class CodexAdapterTests(unittest.TestCase):
                  ('{"type":"item.completed","text":"usage limit reached; 401; 429"}\n'
                   '{"type":"turn.completed","usage":{"input_tokens":429,"output_tokens":401}}',
                   ProviderReviewRequiredError)]
-        for output, error in cases:
-            p = self.provider(runner=fake_cli(exec_rc=1, exec_out=output, write_png=False))
+        for text, error in cases:
+            out, err = self._channels(text)
+            p = self.provider(runner=fake_cli(exec_rc=1, exec_out=out, exec_err=err,
+                                              write_png=False))
             with self.assertRaises(error) as ctx:
                 p.generate(R1024, "b" * 64)
             self.assertNotIn(SECRET, str(ctx.exception))
@@ -793,12 +887,40 @@ class CodexAdapterTests(unittest.TestCase):
             "Image generations remaining: 0. Limit resets in 3h.",
         ]
         for text in variants:
-            for rc, wrote in ((1, False), (0, False)):
-                p = self.provider(runner=fake_cli(exec_rc=rc, exec_out=text, write_png=wrote))
+            out, err = self._channels(text)
+            for rc in (1, 0):
+                p = self.provider(runner=fake_cli(exec_rc=rc, exec_out=out, exec_err=err,
+                                                  write_png=False))
                 with self.assertRaises(QuotaExhaustedError, msg=text) as ctx:
                     p.generate(R1024, "f" * 64)
                 self.assertTrue(ctx.exception.attempt_consumed)
                 self.assertFalse(ctx.exception.retryable)
+
+    def test_echoed_prompt_on_stdout_is_never_read_as_quota(self):
+        """A prompt that itself mentions quota/limits, echoed on stdout as plain
+        text or as non-error JSON events, must not be classified as quota."""
+        prompt_words = "Draw a badge reading 'usage limit reached, try again in 2 hours, 429'"
+        echoes = [prompt_words,
+                  json.dumps({"type": "item.completed", "item": {"text": prompt_words}}),
+                  json.dumps({"type": "user_message", "message": prompt_words})]
+        for echo in echoes:
+            for rc in (1, 0):
+                p = self.provider(runner=fake_cli(exec_rc=rc, exec_out=echo, exec_err="",
+                                                  write_png=False))
+                with self.assertRaises(ProviderReviewRequiredError, msg=echo):
+                    p.generate(req(width=1024, height=1024, prompt=prompt_words), "g" * 64)
+        # The same words on stderr (the CLI's error channel) do halt as quota.
+        p = self.provider(runner=fake_cli(exec_rc=1, exec_out=prompt_words,
+                                          exec_err="usage limit reached", write_png=False))
+        with self.assertRaises(QuotaExhaustedError):
+            p.generate(R1024, "g" * 64)
+
+    def test_real_runner_captures_stderr_separately(self):
+        code = "import sys; print('out-line'); print('err-line', file=sys.stderr)"
+        result = cp._default_runner([sys.executable, "-c", code], None, cp.sanitized_env(), 30)
+        self.assertIn("out-line", result.output)
+        self.assertNotIn("err-line", result.output)
+        self.assertIn("err-line", result.stderr)
 
     def test_missing_cli_does_not_consume_attempt(self):
         p = self.provider(which=lambda name: None, runner=fake_cli())

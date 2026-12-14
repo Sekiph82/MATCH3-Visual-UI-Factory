@@ -12,8 +12,11 @@
   (``ProviderError.attempt_consumed``), so CLI calls per job stay hard-bounded.
 * Outputs are written atomically (temp file in the same folder, then a
   no-replace link/rename). Existing files are never overwritten.
-* Unrecognised or ambiguous provider outcomes after exec started park the job
-  in NEEDS_REVIEW and halt the run (fail closed). FAILED/NEEDS_REVIEW jobs
+* Unrecognised or ambiguous provider outcomes after exec started, including an
+  invalid PNG (wrong size, missing alpha), park the job in NEEDS_REVIEW and
+  halt the run (fail closed). Automatic retry exists only for providers that
+  set ``test_only_auto_retry = True`` (fakes in tests); the real adapter never
+  does. An occupied draft path is refused before any provider call. FAILED/NEEDS_REVIEW jobs
   come back only through the owner-invoked ``requeue`` (capped, audited);
   enqueue dedup never revives them.
 * Size policy: only provider-native sizes are accepted (default
@@ -530,6 +533,12 @@ class ImageGenQueue:
             self._update(digest, status="FAILED", last_error=exc.code)
             summary["failed"] += 1
             return None
+        if path.exists() or path.is_symlink():
+            # Refuse up front: the write would fail after spending quota.
+            self._update(digest, status="NEEDS_REVIEW", last_error="DRAFT_PATH_OCCUPIED")
+            summary["needs_review"] += 1
+            return None
+        auto_retry = getattr(provider, "test_only_auto_retry", False) is True
         attempts = row["attempts"]
         while attempts < row["max_attempts"]:
             attempts += 1
@@ -538,6 +547,13 @@ class ImageGenQueue:
             try:
                 data = self._validated_png(request, provider.generate(request, digest))
             except ProviderError as exc:
+                if exc.retryable and not auto_retry:
+                    # Real providers never auto-retry: an invalid PNG (wrong size,
+                    # no alpha) or other retryable outcome already spent quota.
+                    self._update(digest, status="NEEDS_REVIEW", attempts=attempts,
+                                 last_error=exc.code)
+                    summary["needs_review"] += 1
+                    return exc.code
                 if exc.needs_review:
                     # Exec started, outcome unrecognised: park for owner review, halt.
                     self._update(digest, status="NEEDS_REVIEW",
@@ -558,6 +574,7 @@ class ImageGenQueue:
                                      last_error=exc.code)
                         summary["requeued"] += 1
                     return exc.code
+                # Test/fake providers only (explicit test_only_auto_retry flag).
                 self._update(digest, status="PENDING", last_error=exc.code)
                 continue
             # Record the exact bytes before writing, so recovery can tell our
@@ -611,6 +628,10 @@ class ImageGenQueue:
             self.check_size(request)
             if _approved_active(catalog, request.profile_id, request.asset_key) is not None:
                 raise ApprovedAssetError("asset already has an approved active revision")
+            path = self.output_path(request.profile_id, request.asset_key, request_hash)
+            if path.exists() or path.is_symlink():
+                raise QueueError("draft output path is occupied (foreign or unverified file); "
+                                 "owner must move it aside before requeue")
             new_max = row["max_attempts"] if max_attempts is None else max_attempts
             stamp = _now()
             with closing(self._connect()) as con, con:

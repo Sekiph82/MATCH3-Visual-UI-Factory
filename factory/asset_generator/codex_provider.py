@@ -6,8 +6,9 @@ Design boundaries
   fallback, no network client and no other provider in this module.
 * Missing CLI, missing/unsupported authentication and exhausted quota raise
   typed, non-retryable ``ProviderError`` subclasses so the queue stops safely.
-  Any quota/limit/usage-cap wording in plain-text output or JSON error events
-  halts the run. Once exec has started, nothing is retryable: unrecognised
+  Any quota/limit/usage-cap wording on stderr or in stdout JSON error events
+  halts the run (stderr is captured separately; plain stdout is never
+  scanned). Once exec has started, nothing is retryable: unrecognised
   output, a missing result.png or a timeout raise ``ProviderReviewRequiredError``
   (fail closed; the job waits for an owner requeue).
 * Sizes outside ``CODEX_NATIVE_SIZES`` are refused before any CLI call.
@@ -68,9 +69,9 @@ _SECRET_PATTERNS = (
     re.compile(r"(?i)(\"?(?:access|refresh|id)_token\"?\s*[:=]\s*\"?)[^\s\",}]+"),
     re.compile(r"(?i)((?:api[_-]?key|authorization|password|secret)\"?\s*[:=]\s*\"?)[^\s\",}]+"),
 )
-# Matched against plain-text lines and JSON *error* events only (see
-# _diagnostic_text), so prompt echoes and usage/token-count events in the JSON
-# stream are never read as quota. Any quota/limit/usage-cap wording halts the run.
+# Matched against stderr lines and stdout JSON *error* events only (see
+# _diagnostic_text), so echoed prompts, item text and usage/token-count events
+# are never read as quota. Any quota/limit/usage-cap wording halts the run.
 _QUOTA = re.compile(
     r"(?i)(usage[ _-]?(?:limit|cap)|rate[ _-]?limit|quota|insufficient_quota|"
     r"too many requests|\b429\b|limit (?:reached|exceeded|hit)|"
@@ -84,32 +85,33 @@ _CHATGPT_LOGIN = re.compile(r"(?i)logged in (?:using|with|via) chatgpt")
 _APIKEY_LOGIN = re.compile(r"(?i)logged in (?:using|with|via) (?:an )?api[ _-]?key")
 
 
-def _diagnostic_text(output: str) -> str:
-    """Keep the diagnostic part of `codex exec --json` output.
-
-    Every plain-text (non-JSON) line is kept, with or without the words
-    error/fail. JSON events are kept only when their type/key mentions an
-    error, so prompt echoes and usage/token events never trigger quota/auth.
-    """
+def _json_error_events(stdout: str) -> list[str]:
     keep = []
-    for line in (output or "").splitlines():
+    for line in (stdout or "").splitlines():
         stripped = line.strip()
-        if not stripped:
+        if not stripped.startswith("{"):
+            continue  # plain stdout text may be an echoed prompt: never scanned
+        try:
+            event = json.loads(stripped)
+        except ValueError:
             continue
-        if stripped.startswith("{"):
-            try:
-                event = json.loads(stripped)
-            except ValueError:
-                event = None
-            if isinstance(event, dict):
-                msg = event.get("msg")
-                kind = str(event.get("type", ""))
-                if isinstance(msg, dict):
-                    kind += " " + str(msg.get("type", ""))
-                if "error" in kind.lower() or "error" in event:
-                    keep.append(stripped)
-                continue
-        keep.append(stripped)
+        if not isinstance(event, dict):
+            continue
+        msg = event.get("msg")
+        kind = str(event.get("type", ""))
+        if isinstance(msg, dict):
+            kind += " " + str(msg.get("type", ""))
+        if "error" in kind.lower() or "error" in event:
+            keep.append(stripped)
+    return keep
+
+
+def _diagnostic_text(stdout: str, stderr: str = "") -> str:
+    """Text the CLI emitted as errors: every stderr line plus JSON error events
+    on stdout. Plain stdout lines and non-error JSON events (prompt echoes,
+    item text, usage/token counts) are never scanned for quota/auth wording."""
+    keep = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    keep.extend(_json_error_events(stdout))
     return "\n".join(keep)
 
 
@@ -182,7 +184,8 @@ class ProviderOutputError(ProviderError):
 @dataclass(frozen=True)
 class RunResult:
     returncode: int
-    output: str
+    output: str          # stdout (the `--json` event stream)
+    stderr: str = ""     # captured separately; the CLI's error channel
 
 
 Runner = Callable[[Sequence[str], Optional[bytes], dict, int], RunResult]
@@ -193,14 +196,15 @@ def _default_runner(args: Sequence[str], stdin: Optional[bytes], env: dict,
                     timeout: int) -> RunResult:
     try:
         proc = subprocess.run(list(args), input=stdin, env=env, timeout=timeout,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except subprocess.TimeoutExpired:
         raise ProviderTransientError("Codex CLI timed out after %ss" % timeout) from None
     except FileNotFoundError:
         raise CliUnavailableError("Codex CLI executable could not be launched") from None
     except OSError as exc:
         raise CliUnavailableError("Codex CLI launch failed: " + exc.__class__.__name__) from None
-    return RunResult(proc.returncode, proc.stdout.decode("utf-8", errors="replace"))
+    return RunResult(proc.returncode, proc.stdout.decode("utf-8", errors="replace"),
+                     (proc.stderr or b"").decode("utf-8", errors="replace"))
 
 
 def sanitized_env(base: Optional[dict] = None) -> dict:
@@ -225,6 +229,7 @@ class CodexCliProvider:
     requires_credentials = False  # uses the owner's existing local login only
     billable = False
     native_sizes = CODEX_NATIVE_SIZES
+    # Never set test_only_auto_retry here: any failed real run already spent quota.
 
     def __init__(self, executable: Optional[str] = None, *,
                  runner: Optional[Runner] = None, which: Optional[Which] = None,
@@ -264,7 +269,7 @@ class CodexCliProvider:
         """Verify CLI + ChatGPT session. Raises typed errors; never prints secrets."""
         cli = self.resolve_cli()
         result = self._run(cli + ["login", "status"])
-        text = result.output or ""
+        text = (result.output or "") + "\n" + (result.stderr or "")
         if _APIKEY_LOGIN.search(text):
             raise AuthUnavailableError(
                 "Codex is authenticated with an API key; paid API usage is refused. "
@@ -281,7 +286,7 @@ class CodexCliProvider:
     def _classify_failure(self, result: RunResult, why: str) -> ProviderError:
         """Exec started and did not deliver a PNG. Never returns a retryable error:
         quota/auth halt the run; anything unrecognised fails closed for review."""
-        diagnostic = _diagnostic_text(result.output or "")
+        diagnostic = _diagnostic_text(result.output or "", result.stderr or "")
         if _QUOTA.search(diagnostic):
             return QuotaExhaustedError("Codex usage/quota/limit reached: " + _excerpt(diagnostic),
                                        attempt_consumed=True)
@@ -335,7 +340,8 @@ class CodexCliProvider:
                 # Timeout after launch: ambiguous work, fail closed for review.
                 raise ProviderReviewRequiredError(
                     "Codex exec did not finish: " + str(exc), attempt_consumed=True) from None
-            self._write_log(request_hash, result.output or "")
+            self._write_log(request_hash, "[stdout]\n" + (result.output or "")
+                            + "\n[stderr]\n" + (result.stderr or ""))
             produced = Path(work) / "result.png"
             if result.returncode != 0:
                 raise self._classify_failure(result, "Codex exec failed")

@@ -101,10 +101,13 @@ credential-like name and any proxy URL with embedded credentials is dropped;
 `CODEX_HOME` is not passed). Missing CLI, missing auth and exhausted quota
 raise typed non-retryable errors (`CLI_UNAVAILABLE`, `AUTH_UNAVAILABLE`,
 `QUOTA_EXHAUSTED`) that stop a run. Quota/limit/usage-cap wording is
-recognised with or without the words "error"/"fail". Once exec has started,
-nothing is retried automatically: unrecognised output, a missing
-`result.png` or a timeout raise `PROVIDER_STOP_REVIEW`, the job goes to
-`NEEDS_REVIEW` and the run halts (fail closed). All logs and error excerpts
+recognised with or without the words "error"/"fail", but only on the CLI's
+error channels: stderr (captured separately) and JSON error events on
+stdout. Plain stdout text and non-error JSON events (echoed prompts, item
+text, token counts) are never scanned. Once exec has started, nothing is
+retried automatically: unrecognised output, a missing `result.png`, a
+timeout or an invalid PNG (wrong size, missing alpha) send the job to
+`NEEDS_REVIEW`, charge the attempt and halt the run (fail closed). All logs and error excerpts
 are redacted; the queue stores only error codes.
 
 `imagegen_queue.py` is the **one shared persistent queue** (SQLite in an
@@ -114,8 +117,9 @@ external folder outside this checkout) for all five profiles:
   the same request is a no-op (dedup);
 * every `enqueue`/`run`/`intake` names an explicit target profile, which must
   equal the request profile and resolve to `games/<slug>/profile.json`;
-* bounded retries (default 2, hard cap 5) apply only to fake/test providers
-  and invalid-PNG output; quota/auth/CLI stops refund the attempt only when
+* bounded automatic retries (default 2, hard cap 5) exist only for providers
+  that set `test_only_auto_retry = True` (fakes in tests; the real adapter
+  never does); quota/auth/CLI stops refund the attempt only when
   the generation command never ran, so CLI calls stay hard-bounded across
   runs; one global run lock;
 * interrupted runs are reconciled with the same guards as a normal run: a
@@ -125,7 +129,9 @@ external folder outside this checkout) for all five profiles:
   `REFUSED_APPROVED_EXISTS`;
 * `FAILED`/`NEEDS_REVIEW` jobs return only through the owner-invoked
   `requeue` command (reason required, attempts reset, at most 3 requeues per
-  job, immutable `requeue_audit` row). Enqueue dedup never revives them;
+  job, immutable `requeue_audit` row). Enqueue dedup never revives them.
+  Requeue is refused while a file occupies the draft path, and a run refuses
+  an occupied draft path (`DRAFT_PATH_OCCUPIED`) before any provider call;
 * **size policy:** only the provider's native sizes are accepted (default
   1024x1024, 1536x1024, 1024x1536; assumed for the built-in image tool and
   unverified until the live smoke test). Other sizes are refused at enqueue
