@@ -6,7 +6,13 @@ Design boundaries
   fallback, no network client and no other provider in this module.
 * Missing CLI, missing/unsupported authentication and exhausted quota raise
   typed, non-retryable ``ProviderError`` subclasses so the queue stops safely.
-* The child process environment is stripped of API keys/base URLs, and every
+  Any quota/limit/usage-cap wording in plain-text output or JSON error events
+  halts the run. Once exec has started, nothing is retryable: unrecognised
+  output, a missing result.png or a timeout raise ``ProviderReviewRequiredError``
+  (fail closed; the job waits for an owner requeue).
+* Sizes outside ``CODEX_NATIVE_SIZES`` are refused before any CLI call.
+* The child process environment is an allow-list (OS/runtime plumbing only;
+  credential-like names and credentialed proxy URLs dropped), and every
   log line or error excerpt passes through ``redact`` so tokens are never
   written to disk, the queue database or exception messages.
 * Nothing here runs at import time. Tests inject a fake ``runner``/``which``;
@@ -29,17 +35,27 @@ from typing import Callable, Optional, Sequence
 # Preferred: the owner-named global `codex-imagegen` CLI; fallback: native `codex`.
 CLI_CANDIDATES = ("codex-imagegen", "codex-imagegen.exe", "codex.exe", "codex")
 SHIM_SUFFIXES = frozenset((".cmd", ".bat", ".ps1"))
-STRIPPED_ENV = frozenset((
-    "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE",
-    "OPENAI_ORG_ID", "OPENAI_ORGANIZATION", "OPENAI_PROJECT_ID", "CODEX_HOME",
-    "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT",
-    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_PAT",
-    "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
-    "CLOUDFLARE_API_TOKEN", "CF_API_TOKEN", "NPM_TOKEN",
+# Child environment is an ALLOW-LIST: only OS/runtime plumbing the native CLI
+# needs is passed through. Everything else (API keys, tokens, CODEX_HOME,
+# base URLs) is dropped. The live smoke test must confirm nothing is missing.
+ENV_ALLOWLIST = frozenset(name.upper() for name in (
+    "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
+    "TEMP", "TMP", "TMPDIR", "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+    "PROGRAMW6432", "COMMONPROGRAMFILES", "USERNAME", "USERDOMAIN", "COMPUTERNAME",
+    "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+    "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
 ))
-# Any other variable whose NAME looks credential-like is also dropped.
-_SECRET_ENV_NAME = re.compile(r"(?i)(token|secret|password|api[_-]?key|credential)")
+_PROXY_ENV = frozenset(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"))
+# Second layer: even an allow-listed name is dropped if it looks credential-like.
+_SECRET_ENV_NAME = re.compile(
+    r"(?i)(token|secret|passw|api[_-]?key|credential|auth|(?:^|_)key(?:$|_)|(?:^|_)pat(?:$|_))")
+# Assumed native output sizes of the built-in image tool (gpt-image family).
+# UNVERIFIED until the live smoke test; other sizes are refused before any call.
+CODEX_NATIVE_SIZES = frozenset(((1024, 1024), (1536, 1024), (1024, 1536)))
 MAX_EXCERPT = 240
 DEFAULT_TIMEOUT_S = 1200
 
@@ -52,11 +68,15 @@ _SECRET_PATTERNS = (
     re.compile(r"(?i)(\"?(?:access|refresh|id)_token\"?\s*[:=]\s*\"?)[^\s\",}]+"),
     re.compile(r"(?i)((?:api[_-]?key|authorization|password|secret)\"?\s*[:=]\s*\"?)[^\s\",}]+"),
 )
-# Phrases only (no bare status numbers) and only matched against error lines,
-# so token counts/ids in the JSON event stream cannot be misread as quota/auth.
+# Matched against plain-text lines and JSON *error* events only (see
+# _diagnostic_text), so prompt echoes and usage/token-count events in the JSON
+# stream are never read as quota. Any quota/limit/usage-cap wording halts the run.
 _QUOTA = re.compile(
-    r"(?i)(usage limit|rate[ _-]?limit(?:ed| reached| exceeded)|insufficient_quota|"
-    r"quota (?:exceeded|exhausted|reached)|too many requests)")
+    r"(?i)(usage[ _-]?(?:limit|cap)|rate[ _-]?limit|quota|insufficient_quota|"
+    r"too many requests|\b429\b|limit (?:reached|exceeded|hit)|"
+    r"(?:reached|hit|exceeded) (?:your |the )?(?:[\w']+ )?(?:[\w']+ )?limit|"
+    r"out of credits|credits? (?:exhausted|depleted|remaining: 0)|plan limit|"
+    r"try again (?:in|later|after)|resets? (?:at|in) )")
 _AUTH = re.compile(
     r"(?i)(not logged in|login required|please (?:log|sign) ?in|unauthori[sz]ed|"
     r"authentication (?:failed|required)|token (?:expired|invalid))")
@@ -64,12 +84,12 @@ _CHATGPT_LOGIN = re.compile(r"(?i)logged in (?:using|with|via) chatgpt")
 _APIKEY_LOGIN = re.compile(r"(?i)logged in (?:using|with|via) (?:an )?api[ _-]?key")
 
 
-def _error_text(output: str) -> str:
-    """Keep only error-bearing lines of `codex exec --json` output.
+def _diagnostic_text(output: str) -> str:
+    """Keep the diagnostic part of `codex exec --json` output.
 
-    JSON events count only when their type/key mentions an error; plain-text
-    lines count only when they mention error/fail. Prompt echoes and usage
-    events are therefore ignored by the quota/auth classifier.
+    Every plain-text (non-JSON) line is kept, with or without the words
+    error/fail. JSON events are kept only when their type/key mentions an
+    error, so prompt echoes and usage/token events never trigger quota/auth.
     """
     keep = []
     for line in (output or "").splitlines():
@@ -89,8 +109,7 @@ def _error_text(output: str) -> str:
                 if "error" in kind.lower() or "error" in event:
                     keep.append(stripped)
                 continue
-        if re.search(r"(?i)error|fail", stripped):
-            keep.append(stripped)
+        keep.append(stripped)
     return "\n".join(keep)
 
 
@@ -116,9 +135,11 @@ class ProviderError(RuntimeError):
 
     ``attempt_consumed`` is True when the generation command actually ran, so the
     queue charges the attempt even for non-retryable stops (hard call bound).
+    ``needs_review`` True parks the job in NEEDS_REVIEW (owner requeue only).
     """
     code = "PROVIDER_ERROR"
     retryable = False
+    needs_review = False
 
     def __init__(self, message: str, *, attempt_consumed: bool = False):
         super().__init__(redact(message))
@@ -135,6 +156,17 @@ class AuthUnavailableError(ProviderError):
 
 class QuotaExhaustedError(ProviderError):
     code = "QUOTA_EXHAUSTED"
+
+
+class ProviderReviewRequiredError(ProviderError):
+    """Exec started but the outcome is unrecognised/ambiguous: stop, never retry."""
+    code = "PROVIDER_STOP_REVIEW"
+    needs_review = True
+
+
+class SizeNotNativeError(ProviderError):
+    """Requested size is not a native provider size; refused before any call."""
+    code = "SIZE_NOT_NATIVE"
 
 
 class ProviderTransientError(ProviderError):
@@ -172,10 +204,17 @@ def _default_runner(args: Sequence[str], stdin: Optional[bytes], env: dict,
 
 
 def sanitized_env(base: Optional[dict] = None) -> dict:
-    env = dict(os.environ if base is None else base)
-    for key in list(env):
-        if key.upper() in STRIPPED_ENV or _SECRET_ENV_NAME.search(key):
-            env.pop(key)
+    """Allow-list the child environment; drop credential-like names and proxy
+    URLs that embed credentials."""
+    source = dict(os.environ if base is None else base)
+    env = {}
+    for key, value in source.items():
+        upper = key.upper()
+        if upper not in ENV_ALLOWLIST or _SECRET_ENV_NAME.search(key):
+            continue
+        if upper in _PROXY_ENV and "@" in str(value):
+            continue
+        env[key] = value
     return env
 
 
@@ -185,6 +224,7 @@ class CodexCliProvider:
     supports_ai_generation = True
     requires_credentials = False  # uses the owner's existing local login only
     billable = False
+    native_sizes = CODEX_NATIVE_SIZES
 
     def __init__(self, executable: Optional[str] = None, *,
                  runner: Optional[Runner] = None, which: Optional[Which] = None,
@@ -238,17 +278,19 @@ class CodexCliProvider:
                 "auth": "CHATGPT_SESSION", "billable": False}
 
     # -- generation ------------------------------------------------------
-    def _classify_failure(self, result: RunResult) -> ProviderError:
-        errors = _error_text(result.output or "")
-        if _QUOTA.search(errors):
-            return QuotaExhaustedError("Codex usage/quota exhausted: " + _excerpt(errors),
+    def _classify_failure(self, result: RunResult, why: str) -> ProviderError:
+        """Exec started and did not deliver a PNG. Never returns a retryable error:
+        quota/auth halt the run; anything unrecognised fails closed for review."""
+        diagnostic = _diagnostic_text(result.output or "")
+        if _QUOTA.search(diagnostic):
+            return QuotaExhaustedError("Codex usage/quota/limit reached: " + _excerpt(diagnostic),
                                        attempt_consumed=True)
-        if _AUTH.search(errors):
-            return AuthUnavailableError("Codex authentication failed: " + _excerpt(errors),
+        if _AUTH.search(diagnostic):
+            return AuthUnavailableError("Codex authentication failed: " + _excerpt(diagnostic),
                                         attempt_consumed=True)
-        return ProviderTransientError(
-            "Codex exited %d: %s" % (result.returncode, _excerpt(errors)),
-            attempt_consumed=True)
+        return ProviderReviewRequiredError(
+            "%s (exit %d); unrecognised output, owner review required: %s"
+            % (why, result.returncode, _excerpt(diagnostic)), attempt_consumed=True)
 
     def _write_log(self, request_hash: str, text: str) -> None:
         if self._log_dir is None:
@@ -272,6 +314,10 @@ class CodexCliProvider:
 
     def generate(self, request, request_hash: str) -> bytes:
         """Run one generation in an isolated temp workspace; return PNG bytes."""
+        size = (request.width, request.height)
+        if size not in self.native_sizes:
+            raise SizeNotNativeError("requested %dx%d is not a native size %s; resizing is an "
+                                     "owner decision" % (size[0], size[1], sorted(self.native_sizes)))
         if not self._preflight_ok:
             self.preflight()
         cli = self.resolve_cli()
@@ -283,18 +329,16 @@ class CodexCliProvider:
             ]
             try:
                 result = self._run(args, self.build_prompt(request).encode("utf-8"))
+            except CliUnavailableError:
+                raise  # launch failure: Codex never ran, attempt not consumed
             except ProviderError as exc:
-                # A launch failure never reached Codex; a timeout did.
-                exc.attempt_consumed = not isinstance(exc, CliUnavailableError)
-                raise
+                # Timeout after launch: ambiguous work, fail closed for review.
+                raise ProviderReviewRequiredError(
+                    "Codex exec did not finish: " + str(exc), attempt_consumed=True) from None
             self._write_log(request_hash, result.output or "")
             produced = Path(work) / "result.png"
             if result.returncode != 0:
-                raise self._classify_failure(result)
+                raise self._classify_failure(result, "Codex exec failed")
             if not produced.is_file() or produced.is_symlink():
-                if _QUOTA.search(_error_text(result.output or "")):
-                    raise QuotaExhaustedError("Codex usage/quota exhausted (no output)",
-                                              attempt_consumed=True)
-                raise ProviderOutputError("Codex finished without result.png",
-                                          attempt_consumed=True)
+                raise self._classify_failure(result, "Codex finished without result.png")
             return produced.read_bytes()

@@ -17,17 +17,22 @@ sys.path.insert(0, str(ROOT))
 from factory.asset_catalog.catalog import AssetCatalog  # noqa: E402
 from factory.asset_generator import codex_provider as cp  # noqa: E402
 from factory.asset_generator.codex_provider import (  # noqa: E402
-    AuthUnavailableError, CliUnavailableError, CodexCliProvider, ProviderOutputError,
-    ProviderTransientError, QuotaExhaustedError, RunResult, redact,
+    CODEX_NATIVE_SIZES, AuthUnavailableError, CliUnavailableError, CodexCliProvider,
+    ProviderReviewRequiredError, ProviderTransientError, QuotaExhaustedError, RunResult,
+    SizeNotNativeError, redact,
 )
 from factory.asset_generator.imagegen_queue import (  # noqa: E402
-    ApprovedAssetError, GenerationRequest, ImageGenQueue, QueueBusyError, QueueError,
-    ROUTES, RoutingError, atomic_write_new, load_route,
+    MAX_REQUEUES_PER_JOB, ApprovedAssetError, GenerationRequest, ImageGenQueue,
+    QueueBusyError, QueueError, ROUTES, RoutingError, SizePolicyError, atomic_write_new,
+    load_route,
 )
 from factory.image_processor.png_pipeline import encode_png  # noqa: E402
 
 FIVE = ("Coral_Rescue", "Garage_Legends", "Dino_Islands", "The_Fractured_Realms", "Wonder_Pop")
 SECRET = "sk-THISISAFAKETESTSECRET0123456789"
+# Small test-only size policy keeps the pure-Python PNG codec fast; the default
+# (native Codex sizes) policy is exercised explicitly in SizePolicyTests.
+TEST_SIZES = frozenset({(4, 4)})
 
 
 def png(width=4, height=4, alpha=255, red=40):
@@ -70,7 +75,7 @@ class QueueTestBase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
-        self.queue = ImageGenQueue(self.base / "queue").init()
+        self.queue = ImageGenQueue(self.base / "queue", allowed_sizes=TEST_SIZES).init()
         self.catalog = AssetCatalog(self.base / "store")
         self.catalog.init()
 
@@ -476,6 +481,205 @@ class IntakeBridgeTests(QueueTestBase):
         self.assertLess(len(s["text"]), 300)
 
 
+class HardeningTests(QueueTestBase):
+    """Pre-live hardening on fbe33d3: halts, owner requeue, recovery guards, sizes."""
+
+    def _enqueue(self, key="tile.shell", **kw):
+        return self.queue.enqueue(req(key=key), catalog=self.catalog,
+                                  route_profile="Coral_Rescue", **kw)
+
+    def _run(self, provider):
+        return self.queue.run(provider, catalog=self.catalog, route_profile="Coral_Rescue")
+
+    def _fail(self, key="tile.shell"):
+        job = self._enqueue(key, max_attempts=1)
+        self._run(FakeProvider([ProviderTransientError("x")]))
+        self.assertEqual(self.queue.get(job["request_hash"])["status"], "FAILED")
+        return job["request_hash"]
+
+    # (a) quota / unrecognised output halt the whole run
+    def test_consumed_quota_halts_run_and_spares_remaining_jobs(self):
+        a, b = self._enqueue("tile.a"), self._enqueue("tile.b")
+        fake = FakeProvider([QuotaExhaustedError("Rate limit reached", attempt_consumed=True)])
+        summary = self._run(fake)
+        self.assertEqual((summary["stopped_reason"], len(fake.calls)), ("QUOTA_EXHAUSTED", 1))
+        self.assertEqual((self.queue.get(a["request_hash"])["status"],
+                          self.queue.get(a["request_hash"])["attempts"]), ("PENDING", 1))
+        self.assertEqual(self.queue.get(b["request_hash"])["attempts"], 0)
+
+    def test_unrecognised_outcome_parks_job_for_review_and_halts(self):
+        a, b = self._enqueue("tile.a"), self._enqueue("tile.b")
+        fake = FakeProvider([ProviderReviewRequiredError("??", attempt_consumed=True)])
+        summary = self._run(fake)
+        self.assertEqual((summary["stopped_reason"], summary["needs_review"]),
+                         ("PROVIDER_STOP_REVIEW", 1))
+        row = self.queue.get(a["request_hash"])
+        self.assertEqual((row["status"], row["attempts"]), ("NEEDS_REVIEW", 1))
+        self.assertEqual(self.queue.get(b["request_hash"])["status"], "PENDING")
+        fake2 = FakeProvider()
+        self._run(fake2)
+        self.assertEqual([c[1] for c in fake2.calls], ["tile.b"])  # never auto-retried
+        self.assertEqual(self.queue.get(a["request_hash"])["status"], "NEEDS_REVIEW")
+
+    def test_real_adapter_quota_text_through_queue_halts(self):
+        queue = ImageGenQueue(self.base / "native-q").init()
+        seen = []
+        p = CodexCliProvider(which=which_only("codex.exe"), base_env={"PATH": "x"},
+                             runner=fake_cli(exec_rc=1, write_png=False, seen=seen,
+                                             exec_out="You've hit your usage limit. "
+                                                      "Try again in 2 hours."))
+        a = queue.enqueue(req(key="tile.a", width=1024, height=1024), catalog=self.catalog,
+                          route_profile="Coral_Rescue")
+        b = queue.enqueue(req(key="tile.b", width=1024, height=1024), catalog=self.catalog,
+                          route_profile="Coral_Rescue")
+        summary = queue.run(p, catalog=self.catalog, route_profile="Coral_Rescue")
+        self.assertEqual(summary["stopped_reason"], "QUOTA_EXHAUSTED")
+        self.assertEqual(sum(1 for args, _, _ in seen if "exec" in args), 1)
+        self.assertEqual(queue.get(a["request_hash"])["attempts"], 1)
+        self.assertEqual(queue.get(b["request_hash"])["attempts"], 0)
+
+    # (a) owner requeue path
+    def test_enqueue_dedup_never_revives_failed_job(self):
+        digest = self._fail()
+        again = self._enqueue(max_attempts=1)
+        self.assertEqual((again["deduplicated"], again["status"]), (True, "FAILED"))
+        self.assertEqual(self.queue.get(digest)["status"], "FAILED")
+
+    def test_owner_requeue_resets_attempts_with_audit_row(self):
+        digest = self._fail()
+        out = self.queue.requeue(digest, reason="owner checked quota reset",
+                                 catalog=self.catalog, actor="owner", max_attempts=2)
+        self.assertEqual((out["from_status"], out["requeues_left"]),
+                         ("FAILED", MAX_REQUEUES_PER_JOB - 1))
+        row = self.queue.get(digest)
+        self.assertEqual((row["status"], row["attempts"], row["max_attempts"], row["last_error"]),
+                         ("PENDING", 0, 2, "OWNER_REQUEUED"))
+        audit = self.queue.requeue_audit(digest)
+        self.assertEqual(len(audit), 1)
+        self.assertEqual((audit[0]["from_status"], audit[0]["prior_attempts"],
+                          audit[0]["prior_last_error"], audit[0]["actor"]),
+                         ("FAILED", 1, "PROVIDER_TRANSIENT", "owner"))
+        self.assertEqual(self._run(FakeProvider())["generated"], 1)
+        with closing(sqlite3.connect(str(self.queue.db_path))) as con:
+            with self.assertRaises(sqlite3.DatabaseError):
+                with con:
+                    con.execute("UPDATE requeue_audit SET reason='x'")
+            with self.assertRaises(sqlite3.DatabaseError):
+                with con:
+                    con.execute("DELETE FROM requeue_audit")
+
+    def test_requeue_is_capped(self):
+        digest = self._fail()
+        for _ in range(MAX_REQUEUES_PER_JOB):
+            self.queue.requeue(digest, reason="retry after review", catalog=self.catalog)
+            self._run(FakeProvider([ProviderTransientError("x")]))
+            self.assertEqual(self.queue.get(digest)["status"], "FAILED")
+        with self.assertRaises(QueueError):
+            self.queue.requeue(digest, reason="one more", catalog=self.catalog)
+        self.assertEqual(len(self.queue.requeue_audit(digest)), MAX_REQUEUES_PER_JOB)
+
+    def test_requeue_needs_review_job(self):
+        job = self._enqueue()
+        self._run(FakeProvider([ProviderReviewRequiredError("??", attempt_consumed=True)]))
+        out = self.queue.requeue(job["request_hash"], reason="reviewed log, transient",
+                                 catalog=self.catalog)
+        self.assertEqual(out["from_status"], "NEEDS_REVIEW")
+
+    def test_requeue_rejections(self):
+        failed = self._fail("tile.f")
+        pending = self._enqueue("tile.p")["request_hash"]
+        for bad in (dict(reason="", catalog=self.catalog), dict(reason="ok reason", catalog=None),
+                    dict(reason="ok reason", catalog=self.catalog, actor="bad actor!"),
+                    dict(reason="ok reason", catalog=self.catalog, max_attempts=6)):
+            with self.assertRaises(QueueError):
+                self.queue.requeue(failed, **bad)
+        with self.assertRaises(QueueError):  # only FAILED / NEEDS_REVIEW
+            self.queue.requeue(pending, reason="ok reason", catalog=self.catalog)
+        with self.assertRaises(QueueError):
+            self.queue.requeue("0" * 64, reason="ok reason", catalog=self.catalog)
+        source = self.base / "appr.png"
+        source.write_bytes(png(red=3))
+        rev = self.catalog.ingest(source, "Coral_Rescue", "tile.f", "original", "owner")
+        self.catalog.approve(rev["revision_id"], "owner approval")
+        with self.assertRaises(ApprovedAssetError):
+            self.queue.requeue(failed, reason="ok reason", catalog=self.catalog)
+        with self.queue.run_lock():
+            with self.assertRaises(QueueBusyError):
+                ImageGenQueue(self.queue.root, allowed_sizes=TEST_SIZES).requeue(
+                    failed, reason="ok reason", catalog=self.catalog)
+        self.assertEqual(self.queue.get(failed)["status"], "FAILED")
+        self.assertEqual(self.queue.requeue_audit(failed), [])
+
+    # (c) recovery applies the same guards as a normal run
+    def _crash_during_provider_call(self):
+        job = self._enqueue()
+        with self.assertRaises(KeyboardInterrupt):
+            self._run(FakeProvider([KeyboardInterrupt()]))
+        return job["request_hash"]
+
+    def test_recovery_does_not_adopt_foreign_file(self):
+        digest = self._crash_during_provider_call()
+        path = self.queue.output_path("Coral_Rescue", "tile.shell", digest)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(png(red=250))  # valid PNG, right size, but not ours
+        fake = FakeProvider()
+        summary = self._run(fake)
+        self.assertEqual(summary["reconciled"][0]["resolution"], "NEEDS_REVIEW")
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.queue.get(digest)["status"], "NEEDS_REVIEW")
+        self.assertEqual(path.read_bytes(), png(red=250))
+
+    def test_recovery_refuses_adoption_when_approval_arrived(self):
+        job = self._enqueue()
+        original = self.queue._mark_generated
+
+        def crash(*args, **kwargs):
+            raise KeyboardInterrupt()
+        self.queue._mark_generated = crash
+        with self.assertRaises(KeyboardInterrupt):
+            self._run(FakeProvider())
+        self.queue._mark_generated = original
+        source = self.base / "appr.png"
+        source.write_bytes(png(red=3))
+        rev = self.catalog.ingest(source, "Coral_Rescue", "tile.shell", "original", "owner")
+        self.catalog.approve(rev["revision_id"], "owner approval")
+        summary = self._run(FakeProvider())
+        self.assertEqual(summary["reconciled"][0]["resolution"], "REFUSED_APPROVED_EXISTS")
+        self.assertEqual(self.queue.get(job["request_hash"])["status"], "REFUSED_APPROVED_EXISTS")
+        self.assertEqual(self.queue.intake(self.catalog, route_profile="Coral_Rescue",
+                                           rights="original"), [])
+        self.assertEqual(len(self.catalog.history("Coral_Rescue", "tile.shell")["revisions"]), 1)
+
+    # (e) native-size policy
+    def test_default_policy_refuses_non_native_sizes_at_enqueue(self):
+        queue = ImageGenQueue(self.base / "native-q").init()
+        for w, h in ((4, 4), (512, 512), (1024, 1023)):
+            with self.assertRaises(SizePolicyError):
+                queue.enqueue(req(width=w, height=h), catalog=self.catalog,
+                              route_profile="Coral_Rescue")
+        for w, h in sorted(CODEX_NATIVE_SIZES):
+            queue.enqueue(req(key="tile.n%dx%d" % (w, h), width=w, height=h),
+                          catalog=self.catalog, route_profile="Coral_Rescue")
+        self.assertEqual(queue.summary()["counts"]["Coral_Rescue"]["PENDING"], 3)
+
+    def test_off_policy_rows_refused_before_provider_call(self):
+        job = self._enqueue()  # 4x4 under the test policy
+        strict = ImageGenQueue(self.queue.root)  # default native policy
+        fake = FakeProvider()
+        summary = strict.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
+        self.assertEqual((summary["refused_size"], fake.calls), (1, []))
+        row = strict.get(job["request_hash"])
+        self.assertEqual((row["status"], row["last_error"]), ("FAILED", "SIZE_NOT_NATIVE"))
+
+    def test_provider_native_sizes_also_enforced(self):
+        job = self._enqueue()
+        fake = FakeProvider()
+        fake.native_sizes = CODEX_NATIVE_SIZES
+        summary = self._run(fake)
+        self.assertEqual((summary["refused_size"], fake.calls), (1, []))
+        self.assertEqual(self.queue.get(job["request_hash"])["last_error"], "SIZE_NOT_NATIVE")
+
+
 def fake_cli(login="Logged in using ChatGPT", exec_rc=0, exec_out="{}", write_png=True,
              seen=None):
     def runner(args, stdin, env, timeout):
@@ -488,6 +692,9 @@ def fake_cli(login="Logged in using ChatGPT", exec_rc=0, exec_out="{}", write_pn
             (work / "result.png").write_bytes(png())
         return RunResult(exec_rc, exec_out)
     return runner
+
+
+R1024 = req(width=1024, height=1024)
 
 
 def which_only(*names):
@@ -544,7 +751,7 @@ class CodexAdapterTests(unittest.TestCase):
         p = self.provider(runner=fake_cli(seen=seen), base_env=env)
         info = p.preflight()
         self.assertEqual((info["auth"], info["billable"]), ("CHATGPT_SESSION", False))
-        data = p.generate(req(), "a" * 64)
+        data = p.generate(R1024, "a" * 64)
         self.assertEqual(data, png())
         for args, stdin, child_env in seen:
             self.assertEqual(set(child_env), {"PATH"})
@@ -553,29 +760,50 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertIn("exec", exec_args)
         self.assertIn(b"Coral_Rescue", stdin)
 
-    def test_quota_auth_and_generic_failures_classified(self):
+    def test_quota_auth_and_unrecognised_failures_classified(self):
         cases = [("ERROR: You've hit your usage limit. " + SECRET, QuotaExhaustedError),
                  ("Error: HTTP 429 Too Many Requests", QuotaExhaustedError),
                  ('{"type":"error","message":"You have hit your usage limit"}',
                   QuotaExhaustedError),
                  ("error: 401 Unauthorized: token expired", AuthUnavailableError),
-                 ("segfault in renderer", ProviderTransientError),
-                 # Prompt echo / usage events are not error lines: never quota/auth.
+                 # Unrecognised output after exec started: fail closed, never retry.
+                 ("segfault in renderer", ProviderReviewRequiredError),
+                 # Prompt echo / usage events are not diagnostics: never quota/auth.
                  ('{"type":"item.completed","text":"usage limit reached; 401; 429"}\n'
                   '{"type":"turn.completed","usage":{"input_tokens":429,"output_tokens":401}}',
-                  ProviderTransientError)]
+                  ProviderReviewRequiredError)]
         for output, error in cases:
             p = self.provider(runner=fake_cli(exec_rc=1, exec_out=output, write_png=False))
             with self.assertRaises(error) as ctx:
-                p.generate(req(), "b" * 64)
+                p.generate(R1024, "b" * 64)
             self.assertNotIn(SECRET, str(ctx.exception))
-            self.assertEqual(ctx.exception.retryable, error is ProviderTransientError)
+            self.assertFalse(ctx.exception.retryable)
             self.assertTrue(ctx.exception.attempt_consumed)
+            self.assertEqual(ctx.exception.needs_review, error is ProviderReviewRequiredError)
+
+    def test_realistic_quota_wording_without_error_or_fail_halts(self):
+        variants = [
+            "You've hit your usage limit. Upgrade to Pro or try again in 2 hours.",
+            "Rate limit reached for images per min. Please wait.",
+            "You have reached your plan's image generation limit; it resets at 14:00 UTC.",
+            "stream disconnected before completion: 429 Too Many Requests",
+            '{"type":"error","message":"Usage cap reached for this period"}',
+            "Quota exceeded. Check your plan.",
+            "insufficient_quota",
+            "Image generations remaining: 0. Limit resets in 3h.",
+        ]
+        for text in variants:
+            for rc, wrote in ((1, False), (0, False)):
+                p = self.provider(runner=fake_cli(exec_rc=rc, exec_out=text, write_png=wrote))
+                with self.assertRaises(QuotaExhaustedError, msg=text) as ctx:
+                    p.generate(R1024, "f" * 64)
+                self.assertTrue(ctx.exception.attempt_consumed)
+                self.assertFalse(ctx.exception.retryable)
 
     def test_missing_cli_does_not_consume_attempt(self):
         p = self.provider(which=lambda name: None, runner=fake_cli())
         with self.assertRaises(CliUnavailableError) as ctx:
-            p.generate(req(), "e" * 64)
+            p.generate(R1024, "e" * 64)
         self.assertFalse(ctx.exception.attempt_consumed)
 
     def test_other_credentials_stripped_and_redacted(self):
@@ -585,20 +813,56 @@ class CodexAdapterTests(unittest.TestCase):
         p = self.provider(runner=fake_cli(seen=seen), base_env=env)
         p.preflight()
         self.assertEqual(set(seen[0][2]), {"PATH", "USERPROFILE"})
+
+    def test_env_is_allow_listed(self):
+        seen = []
+        env = {"PATH": "x", "SYSTEMROOT": "C:/Windows", "TEMP": "t", "TMP": "t",
+               "APPDATA": "a", "LOCALAPPDATA": "l", "HOME": "h",
+               "HTTPS_PROXY": "http://proxy:8080", "HTTP_PROXY": "http://u:pw@proxy:8080",
+               "OPENAI_KEY": "k1", "AZURE_OPENAI_KEY": "k2", "MY_TOKEN": "t", "FOO_SECRET": "s",
+               "BAR_PAT": "p", "CODEX_HOME": "c", "OPENAI_BASE_URL": "u", "RANDOM_VAR": "r",
+               "DB_PASSWORD": "pw", "SERVICE_AUTH": "a"}
+        p = self.provider(runner=fake_cli(seen=seen), base_env=env)
+        p.preflight()
+        self.assertEqual(set(seen[0][2]), {"PATH", "SYSTEMROOT", "TEMP", "TMP", "APPDATA",
+                                           "LOCALAPPDATA", "HOME", "HTTPS_PROXY"})
+        self.assertEqual(set(cp.sanitized_env({"Path": "x", "AZURE_OPENAI_KEY": "k"})),
+                         {"Path"})
         text = redact("gh ghp_%s pat github_pat_%s aws AKIA%s" % ("A" * 36, "B" * 40, "C" * 16))
         for leaked in ("A" * 36, "B" * 40, "AKIA" + "C" * 16):
             self.assertNotIn(leaked, text)
 
-    def test_success_exit_without_png_is_output_error(self):
+    def test_success_exit_without_png_stops_for_review(self):
         p = self.provider(runner=fake_cli(write_png=False))
-        with self.assertRaises(ProviderOutputError):
-            p.generate(req(), "c" * 64)
+        with self.assertRaises(ProviderReviewRequiredError) as ctx:
+            p.generate(R1024, "c" * 64)
+        self.assertTrue(ctx.exception.attempt_consumed)
+
+    def test_exec_timeout_stops_for_review(self):
+        def runner(args, stdin, env, timeout):
+            if "login" in args:
+                return RunResult(0, "Logged in using ChatGPT")
+            raise ProviderTransientError("Codex CLI timed out after 1s")
+        p = self.provider(runner=runner)
+        with self.assertRaises(ProviderReviewRequiredError) as ctx:
+            p.generate(R1024, "c" * 64)
+        self.assertTrue(ctx.exception.attempt_consumed)
+
+    def test_non_native_size_refused_before_any_cli_call(self):
+        seen = []
+        p = self.provider(runner=fake_cli(seen=seen))
+        for w, h in ((4, 4), (512, 512), (1024, 1023), (2048, 2048)):
+            with self.assertRaises(SizeNotNativeError) as ctx:
+                p.generate(req(width=w, height=h), "c" * 64)
+            self.assertFalse(ctx.exception.attempt_consumed)
+        self.assertEqual(seen, [])
+        self.assertEqual(CodexCliProvider.native_sizes, CODEX_NATIVE_SIZES)
 
     def test_secrets_never_reach_logs_errors_or_queue(self):
         noisy = ('{"access_token":"%s"} Authorization: Bearer abcdefghijklmnop %s '
                  'eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl' % (SECRET, SECRET))
         p = self.provider(runner=fake_cli(exec_out=noisy))
-        p.generate(req(), "d" * 64)
+        p.generate(R1024, "d" * 64)
         log_text = "".join(f.read_text(encoding="utf-8") for f in self.logs.iterdir())
         for secret in (SECRET, "abcdefghijklmnop", "eyJhbGciOiJI.eyJzdWIiOiIx"):
             self.assertNotIn(secret, log_text)
@@ -607,9 +871,11 @@ class CodexAdapterTests(unittest.TestCase):
         # Through the queue: a failing provider leaves only typed codes in SQLite.
         base = Path(self.tmp.name)
         queue = ImageGenQueue(base / "q").init()
-        queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
+        job = queue.enqueue(R1024, catalog=self.catalog, route_profile="Coral_Rescue")
         failing = self.provider(runner=fake_cli(exec_rc=3, exec_out=noisy, write_png=False))
-        queue.run(failing, catalog=self.catalog, route_profile="Coral_Rescue")
+        summary = queue.run(failing, catalog=self.catalog, route_profile="Coral_Rescue")
+        self.assertEqual(summary["stopped_reason"], "PROVIDER_STOP_REVIEW")
+        self.assertEqual(queue.get(job["request_hash"])["status"], "NEEDS_REVIEW")
         raw = queue.db_path.read_bytes()
         self.assertNotIn(SECRET.encode(), raw)
         self.assertNotIn(b"abcdefghijklmnop", raw)

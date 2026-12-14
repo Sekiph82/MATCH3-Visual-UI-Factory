@@ -12,9 +12,17 @@
   (``ProviderError.attempt_consumed``), so CLI calls per job stay hard-bounded.
 * Outputs are written atomically (temp file in the same folder, then a
   no-replace link/rename). Existing files are never overwritten.
+* Unrecognised or ambiguous provider outcomes after exec started park the job
+  in NEEDS_REVIEW and halt the run (fail closed). FAILED/NEEDS_REVIEW jobs
+  come back only through the owner-invoked ``requeue`` (capped, audited);
+  enqueue dedup never revives them.
+* Size policy: only provider-native sizes are accepted (default
+  ``CODEX_NATIVE_SIZES``); other sizes are refused at enqueue and again before
+  any provider call. Resizing is an owner decision, not done here.
 * A global non-blocking run lock allows one runner at a time; an interrupted
-  run is reconciled on the next run (completed outputs adopted, others
-  requeued within the attempt bound).
+  run is reconciled on the next run. A file at the draft path is adopted only
+  if its SHA-256 equals the hash recorded just before the atomic write and the
+  key still has no approved revision; anything else goes to NEEDS_REVIEW.
 * The intake bridge appends PENDING candidate revisions to the existing VF-02
   SHA-256 catalog via ``AssetCatalog.ingest``. It never approves, never
   activates and refuses keys that already have an approved active revision.
@@ -28,6 +36,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -44,7 +53,7 @@ from factory.asset_catalog.catalog import (  # noqa: E402
 )
 from factory.asset_generator.providers import VisualRequest  # noqa: E402
 from factory.asset_generator.codex_provider import (  # noqa: E402
-    ProviderError, ProviderOutputError, redact,
+    CODEX_NATIVE_SIZES, ProviderError, ProviderOutputError, redact,
 )
 from factory.image_processor.png_pipeline import decode_png, ImageError  # noqa: E402
 
@@ -53,6 +62,9 @@ DEFAULT_MAX_ATTEMPTS = 2
 HARD_MAX_ATTEMPTS = 5
 MAX_PROMPT_CHARS = 4000
 MAX_JOBS_PER_RUN = 100
+MAX_REQUEUES_PER_JOB = 3
+MAX_REASON_CHARS = 500
+REQUEUEABLE = ("FAILED", "NEEDS_REVIEW")
 ROUTES = {
     "Coral_Rescue": "coral_rescue",
     "Garage_Legends": "garage_legends",
@@ -62,7 +74,7 @@ ROUTES = {
 }
 FORBIDDEN_OUTPUT_PARTS = frozenset(("approved", "final", "masters", ".git"))
 STATUSES = ("PENDING", "RUNNING", "GENERATED", "INTAKEN", "FAILED",
-            "REFUSED_APPROVED_EXISTS")
+            "NEEDS_REVIEW", "REFUSED_APPROVED_EXISTS")
 QUEUE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
  request_hash TEXT PRIMARY KEY CHECK(length(request_hash)=64),
@@ -80,6 +92,21 @@ CREATE TABLE IF NOT EXISTS jobs (
  updated_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_profile_status ON jobs(profile, status, created_utc);
+CREATE TABLE IF NOT EXISTS requeue_audit (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ request_hash TEXT NOT NULL REFERENCES jobs(request_hash),
+ from_status TEXT NOT NULL,
+ prior_attempts INTEGER NOT NULL,
+ prior_last_error TEXT,
+ new_max_attempts INTEGER NOT NULL,
+ actor TEXT NOT NULL,
+ reason TEXT NOT NULL,
+ created_utc TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS freeze_requeue_audit_update
+ BEFORE UPDATE ON requeue_audit BEGIN SELECT RAISE(ABORT, 'immutable audit'); END;
+CREATE TRIGGER IF NOT EXISTS freeze_requeue_audit_delete
+ BEFORE DELETE ON requeue_audit BEGIN SELECT RAISE(ABORT, 'immutable audit'); END;
 """
 
 
@@ -97,6 +124,10 @@ class ApprovedAssetError(QueueError):
 
 class QueueBusyError(QueueError):
     code = "QUEUE_BUSY"
+
+
+class SizePolicyError(QueueError):
+    code = "SIZE_NOT_NATIVE"
 
 
 def _now() -> str:
@@ -227,8 +258,20 @@ def _approved_active(catalog: AssetCatalog, profile: str, key: str):
     return catalog.history(profile, key)["active_revision_id"]
 
 
+def _size_policy(sizes) -> frozenset:
+    try:
+        policy = frozenset((int(w), int(h)) for w, h in sizes)
+    except (TypeError, ValueError):
+        raise QueueError("allowed_sizes must be (width, height) pairs") from None
+    if not policy or any(w <= 0 or h <= 0 or w > 8192 or h > 8192 for w, h in policy):
+        raise QueueError("allowed_sizes must be a non-empty set of valid sizes")
+    return policy
+
+
 class ImageGenQueue:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, allowed_sizes=CODEX_NATIVE_SIZES):
+        self.allowed_sizes = _size_policy(allowed_sizes)
+        self._schema_checked = False
         self.root = Path(root)
         self.db_path = self.root / "imagegen_queue.sqlite3"
         self.drafts = self.root / "drafts"
@@ -255,7 +298,21 @@ class ImageGenQueue:
             raise QueueError("queue missing: run init first")
         con = sqlite3.connect(str(self.db_path), timeout=10)
         con.row_factory = sqlite3.Row
+        if not self._schema_checked:  # adds new tables to queues made by older code
+            con.executescript(QUEUE_SCHEMA)
+            self._schema_checked = True
         return con
+
+    def check_size(self, request: GenerationRequest, provider=None) -> None:
+        size = (request.width, request.height)
+        if size not in self.allowed_sizes:
+            raise SizePolicyError("size %dx%d is not in the queue's native-size policy %s; "
+                                  "resizing is an owner decision"
+                                  % (size[0], size[1], sorted(self.allowed_sizes)))
+        native = getattr(provider, "native_sizes", None)
+        if native is not None and size not in native:
+            raise SizePolicyError("size %dx%d is not native for provider %s"
+                                  % (size[0], size[1], getattr(provider, "provider_id", "?")))
 
     def output_path(self, profile: str, asset_key: str, request_hash: str) -> Path:
         path = self.drafts / profile / asset_key / (request_hash + ".png")
@@ -333,6 +390,7 @@ class ImageGenQueue:
                                % (request.profile_id, route_profile))
         if type(max_attempts) is not int or not 1 <= max_attempts <= HARD_MAX_ATTEMPTS:
             raise QueueError("max_attempts must be 1..%d" % HARD_MAX_ATTEMPTS)
+        self.check_size(request)
         if _approved_active(catalog, request.profile_id, request.asset_key) is not None:
             raise ApprovedAssetError("asset %s/%s already has an approved active revision; "
                                      "owner must choose a new key or replacement workflow"
@@ -369,39 +427,54 @@ class ImageGenQueue:
             raise ProviderOutputError("transparency required but PNG is fully opaque")
         return data
 
-    def _reconcile_interrupted(self) -> list[dict]:
-        """Resolve RUNNING rows left by a crashed/interrupted run (lock is held)."""
+    def _reconcile_interrupted(self, catalog: AssetCatalog) -> list[dict]:
+        """Resolve RUNNING rows left by a crashed/interrupted run (lock is held).
+
+        Applies the same guards as a normal run before adopting anything: the
+        file must be exactly the bytes this queue recorded before its atomic
+        write (otherwise it is foreign) and the key must not have an approved
+        catalog revision.
+        """
         outcomes = []
         with closing(self._connect()) as con:
             rows = con.execute("SELECT * FROM jobs WHERE status='RUNNING'").fetchall()
         for row in rows:
             digest = row["request_hash"]
+
+            def resolve(resolution, **values):
+                self._update(digest, **values)
+                outcomes.append({"request_hash": digest, "resolution": resolution})
             try:
                 request = self._load(row)
+                path = self.output_path(request.profile_id, request.asset_key, digest)
             except QueueError as exc:
-                self._update(digest, status="FAILED", last_error=exc.code)
-                outcomes.append({"request_hash": digest, "resolution": "FAILED"})
+                resolve("FAILED", status="FAILED", last_error=exc.code)
                 continue
-            path = self.output_path(request.profile_id, request.asset_key, digest)
-            adopted = False
-            if path.is_file() and not path.is_symlink():
-                data = path.read_bytes()
-                try:
-                    self._validated_png(request, data)
-                    adopted = True
-                except ProviderError:
-                    adopted = False
-            if adopted:
-                self._update(digest, status="GENERATED", last_error=None,
-                             output_relpath=path.relative_to(self.root).as_posix(),
-                             output_sha256=hashlib.sha256(data).hexdigest())
-                outcomes.append({"request_hash": digest, "resolution": "ADOPTED_OUTPUT"})
+            if path.exists() or path.is_symlink():
+                expected = row["output_sha256"]
+                data = path.read_bytes() if path.is_file() and not path.is_symlink() else None
+                ours = (data is not None and expected is not None
+                        and hashlib.sha256(data).hexdigest() == expected)
+                if ours:
+                    try:
+                        self._validated_png(request, data)
+                    except ProviderError:
+                        ours = False
+                if not ours:
+                    resolve("NEEDS_REVIEW", status="NEEDS_REVIEW",
+                            last_error="FOREIGN_OR_UNVERIFIED_DRAFT_OUTPUT")
+                elif _approved_active(catalog, request.profile_id, request.asset_key) is not None:
+                    resolve("REFUSED_APPROVED_EXISTS", status="REFUSED_APPROVED_EXISTS",
+                            last_error=ApprovedAssetError.code)
+                else:
+                    resolve("ADOPTED_OUTPUT", status="GENERATED", last_error=None,
+                            output_relpath=path.relative_to(self.root).as_posix())
             elif row["attempts"] >= row["max_attempts"]:
-                self._update(digest, status="FAILED", last_error="INTERRUPTED_ATTEMPTS_EXHAUSTED")
-                outcomes.append({"request_hash": digest, "resolution": "FAILED"})
+                resolve("FAILED", status="FAILED", last_error="INTERRUPTED_ATTEMPTS_EXHAUSTED",
+                        output_relpath=None, output_sha256=None)
             else:
-                self._update(digest, status="PENDING", last_error="INTERRUPTED_REQUEUED")
-                outcomes.append({"request_hash": digest, "resolution": "REQUEUED"})
+                resolve("REQUEUED", status="PENDING", last_error="INTERRUPTED_REQUEUED",
+                        output_relpath=None, output_sha256=None)
         return outcomes
 
     def run(self, provider, *, route_profile: str, catalog: AssetCatalog,
@@ -412,10 +485,10 @@ class ImageGenQueue:
         if type(max_jobs) is not int or not 1 <= max_jobs <= MAX_JOBS_PER_RUN:
             raise QueueError("max_jobs must be 1..%d" % MAX_JOBS_PER_RUN)
         summary = {"profile": route_profile, "generated": 0, "failed": 0, "requeued": 0,
-                   "refused_approved": 0, "provider_calls": 0, "reconciled": [],
-                   "stopped_reason": None}
+                   "needs_review": 0, "refused_approved": 0, "refused_size": 0,
+                   "provider_calls": 0, "reconciled": [], "stopped_reason": None}
         with self.run_lock():
-            summary["reconciled"] = self._reconcile_interrupted()
+            summary["reconciled"] = self._reconcile_interrupted(catalog)
             try:
                 provider.preflight()
             except ProviderError as exc:
@@ -441,6 +514,12 @@ class ImageGenQueue:
             self._update(digest, status="FAILED", last_error=exc.code)
             summary["failed"] += 1
             return None
+        try:
+            self.check_size(request, provider)
+        except SizePolicyError as exc:
+            self._update(digest, status="FAILED", last_error=exc.code)
+            summary["refused_size"] += 1
+            return None
         if _approved_active(catalog, request.profile_id, request.asset_key) is not None:
             self._update(digest, status="REFUSED_APPROVED_EXISTS", last_error=ApprovedAssetError.code)
             summary["refused_approved"] += 1
@@ -459,6 +538,13 @@ class ImageGenQueue:
             try:
                 data = self._validated_png(request, provider.generate(request, digest))
             except ProviderError as exc:
+                if exc.needs_review:
+                    # Exec started, outcome unrecognised: park for owner review, halt.
+                    self._update(digest, status="NEEDS_REVIEW",
+                                 attempts=attempts if exc.attempt_consumed else attempts - 1,
+                                 last_error=exc.code)
+                    summary["needs_review"] += 1
+                    return exc.code
                 if not exc.retryable:
                     # Provider unavailable: stop safely. The attempt is refunded only
                     # when the generation command never ran (hard bound on CLI calls).
@@ -474,10 +560,15 @@ class ImageGenQueue:
                     return exc.code
                 self._update(digest, status="PENDING", last_error=exc.code)
                 continue
+            # Record the exact bytes before writing, so recovery can tell our
+            # completed write apart from a foreign file at the same path.
+            self._update(digest, output_relpath=path.relative_to(self.root).as_posix(),
+                         output_sha256=hashlib.sha256(data).hexdigest())
             try:
                 atomic_write_new(path, data)
             except QueueError as exc:
-                self._update(digest, status="FAILED", last_error=exc.code)
+                self._update(digest, status="FAILED", last_error=exc.code,
+                             output_relpath=None, output_sha256=None)
                 summary["failed"] += 1
                 return None
             self._mark_generated(digest, path, data)
@@ -491,6 +582,66 @@ class ImageGenQueue:
         self._update(digest, status="GENERATED", last_error=None,
                      output_relpath=path.relative_to(self.root).as_posix(),
                      output_sha256=hashlib.sha256(data).hexdigest())
+
+    # -- owner requeue ---------------------------------------------------
+    def requeue(self, request_hash: str, *, reason: str, catalog: AssetCatalog,
+                actor: str = "owner", max_attempts: int | None = None) -> dict:
+        """Owner-invoked return of a FAILED/NEEDS_REVIEW job to PENDING.
+
+        Resets attempts to 0 (max_attempts capped at HARD_MAX_ATTEMPTS), allows at
+        most MAX_REQUEUES_PER_JOB requeues per job and appends an immutable
+        audit row. Approved-asset and size guards are re-checked.
+        """
+        _require_catalog(catalog)
+        if not isinstance(reason, str) or not 3 <= len(reason.strip()) <= MAX_REASON_CHARS:
+            raise QueueError("requeue reason required (3..%d characters)" % MAX_REASON_CHARS)
+        if not isinstance(actor, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]{1,64}", actor):
+            raise QueueError("requeue actor must be a short identifier")
+        if max_attempts is not None and (type(max_attempts) is not int
+                                         or not 1 <= max_attempts <= HARD_MAX_ATTEMPTS):
+            raise QueueError("max_attempts must be 1..%d" % HARD_MAX_ATTEMPTS)
+        with self.run_lock():
+            row = self.get(request_hash) if isinstance(request_hash, str) else None
+            if row is None:
+                raise QueueError("unknown queued job")
+            if row["status"] not in REQUEUEABLE:
+                raise QueueError("only FAILED or NEEDS_REVIEW jobs can be requeued (status %s)"
+                                 % row["status"])
+            request = self._load(row)
+            self.check_size(request)
+            if _approved_active(catalog, request.profile_id, request.asset_key) is not None:
+                raise ApprovedAssetError("asset already has an approved active revision")
+            new_max = row["max_attempts"] if max_attempts is None else max_attempts
+            stamp = _now()
+            with closing(self._connect()) as con, con:
+                con.execute("BEGIN IMMEDIATE")
+                current = con.execute("SELECT status FROM jobs WHERE request_hash=?",
+                                      (request_hash,)).fetchone()
+                if current["status"] != row["status"]:
+                    raise QueueError("job changed concurrently; retry requeue")
+                used = con.execute("SELECT COUNT(*) FROM requeue_audit WHERE request_hash=?",
+                                   (request_hash,)).fetchone()[0]
+                if used >= MAX_REQUEUES_PER_JOB:
+                    raise QueueError("requeue cap (%d) reached for this job; change the request"
+                                     % MAX_REQUEUES_PER_JOB)
+                con.execute(
+                    """INSERT INTO requeue_audit (request_hash, from_status, prior_attempts,
+                    prior_last_error, new_max_attempts, actor, reason, created_utc)
+                    VALUES (?,?,?,?,?,?,?,?)""",
+                    (request_hash, row["status"], row["attempts"], row["last_error"], new_max,
+                     actor, redact(reason.strip()), stamp))
+                con.execute(
+                    """UPDATE jobs SET status='PENDING', attempts=0, max_attempts=?,
+                    last_error='OWNER_REQUEUED', output_relpath=NULL, output_sha256=NULL,
+                    updated_utc=? WHERE request_hash=?""", (new_max, stamp, request_hash))
+        return {"request_hash": request_hash, "status": "PENDING", "from_status": row["status"],
+                "requeues_used": used + 1, "requeues_left": MAX_REQUEUES_PER_JOB - used - 1}
+
+    def requeue_audit(self, request_hash: str) -> list[dict]:
+        with closing(self._connect()) as con:
+            rows = con.execute("SELECT * FROM requeue_audit WHERE request_hash=? ORDER BY id",
+                               (request_hash,)).fetchall()
+        return [dict(r) for r in rows]
 
     # -- intake bridge ---------------------------------------------------
     def intake(self, catalog: AssetCatalog, *, route_profile: str, rights: str,
@@ -575,6 +726,11 @@ def main(argv=None) -> int:
     run.add_argument("--max-jobs", type=int, default=1)
     run.add_argument("--store", type=Path, required=True)
     run.add_argument("--codex-cli")
+    req = sub.add_parser("requeue", help="owner-invoked requeue of a FAILED/NEEDS_REVIEW job")
+    req.add_argument("--request-hash", required=True)
+    req.add_argument("--reason", required=True)
+    req.add_argument("--store", type=Path, required=True)
+    req.add_argument("--actor", default="owner")
     intake = sub.add_parser("intake")
     intake.add_argument("--profile", required=True)
     intake.add_argument("--store", type=Path, required=True)
@@ -598,6 +754,9 @@ def main(argv=None) -> int:
             catalog = AssetCatalog(args.store)
             result = queue.run(provider, route_profile=args.profile,
                                max_jobs=args.max_jobs, catalog=catalog)
+        elif args.command == "requeue":
+            result = queue.requeue(args.request_hash, reason=args.reason,
+                                   catalog=AssetCatalog(args.store), actor=args.actor)
         else:
             result = queue.intake(AssetCatalog(args.store), route_profile=args.profile,
                                   rights=args.rights)

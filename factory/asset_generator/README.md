@@ -94,11 +94,18 @@ PASS, 7 Windows symlink SKIP, 13 Unity EditMode PASS. New batch code and
 `codex_provider.py` is an adapter around the owner's **local** Codex CLI
 (`codex-imagegen` preferred, native `codex`/`codex.exe` fallback; `.cmd`/
 `.bat`/`.ps1` shims are not launched). It accepts only a ChatGPT-session
-login: API-key login is refused, API keys/base URLs are stripped from the
-child environment, and there is **no paid API fallback**. Missing CLI,
-missing auth and exhausted quota raise typed non-retryable errors
-(`CLI_UNAVAILABLE`, `AUTH_UNAVAILABLE`, `QUOTA_EXHAUSTED`) that stop a run.
-All logs and error excerpts are redacted; the queue stores only error codes.
+login: API-key login is refused, and there is **no paid API fallback**. The
+child environment is an **allow-list** (PATH, SYSTEMROOT, TEMP/TMP,
+USERPROFILE/HOME, APPDATA/LOCALAPPDATA and similar OS plumbing; any
+credential-like name and any proxy URL with embedded credentials is dropped;
+`CODEX_HOME` is not passed). Missing CLI, missing auth and exhausted quota
+raise typed non-retryable errors (`CLI_UNAVAILABLE`, `AUTH_UNAVAILABLE`,
+`QUOTA_EXHAUSTED`) that stop a run. Quota/limit/usage-cap wording is
+recognised with or without the words "error"/"fail". Once exec has started,
+nothing is retried automatically: unrecognised output, a missing
+`result.png` or a timeout raise `PROVIDER_STOP_REVIEW`, the job goes to
+`NEEDS_REVIEW` and the run halts (fail closed). All logs and error excerpts
+are redacted; the queue stores only error codes.
 
 `imagegen_queue.py` is the **one shared persistent queue** (SQLite in an
 external folder outside this checkout) for all five profiles:
@@ -107,11 +114,24 @@ external folder outside this checkout) for all five profiles:
   the same request is a no-op (dedup);
 * every `enqueue`/`run`/`intake` names an explicit target profile, which must
   equal the request profile and resolve to `games/<slug>/profile.json`;
-* bounded retries (default 2, hard cap 5); quota/auth/CLI stops do not
-  consume attempts
-  unless the generation command actually ran (then the attempt is charged,
-  so CLI calls stay hard-bounded across runs); one global run lock; interrupted runs are reconciled
-  (complete outputs adopted, others requeued within the bound);
+* bounded retries (default 2, hard cap 5) apply only to fake/test providers
+  and invalid-PNG output; quota/auth/CLI stops refund the attempt only when
+  the generation command never ran, so CLI calls stay hard-bounded across
+  runs; one global run lock;
+* interrupted runs are reconciled with the same guards as a normal run: a
+  file at the draft path is adopted only if it matches the SHA-256 recorded
+  just before the atomic write and the key still has no approved revision;
+  otherwise the job goes to `NEEDS_REVIEW` (file preserved) or
+  `REFUSED_APPROVED_EXISTS`;
+* `FAILED`/`NEEDS_REVIEW` jobs return only through the owner-invoked
+  `requeue` command (reason required, attempts reset, at most 3 requeues per
+  job, immutable `requeue_audit` row). Enqueue dedup never revives them;
+* **size policy:** only the provider's native sizes are accepted (default
+  1024x1024, 1536x1024, 1024x1536; assumed for the built-in image tool and
+  unverified until the live smoke test). Other sizes are refused at enqueue
+  and again before any provider call, so no quota is spent on them.
+  Resizing/cropping to game sizes is an **owner decision** and is not done
+  here;
 * drafts are written atomically (temp file, then no-replace link/rename) to
   `drafts/<profile>/<asset_key>/<request_sha256>.png`; existing files are
   never overwritten;
@@ -129,6 +149,8 @@ python -B factory/asset_generator/imagegen_queue.py --queue "D:\VUF_IMAGEGEN_QUE
 # LIVE (owner session/quota) - not run by builders:
 python -B factory/asset_generator/imagegen_queue.py --queue "D:\VUF_IMAGEGEN_QUEUE" run --profile Coral_Rescue --max-jobs 1 --store "D:\VUF_ORIGINAL_STORE"
 python -B factory/asset_generator/imagegen_queue.py --queue "D:\VUF_IMAGEGEN_QUEUE" intake --profile Coral_Rescue --store "D:\VUF_ORIGINAL_STORE" --rights original
+# Owner-only: return a FAILED/NEEDS_REVIEW job after reviewing its local log
+python -B factory/asset_generator/imagegen_queue.py --queue "D:\VUF_IMAGEGEN_QUEUE" requeue --request-hash "<64-hex>" --reason "quota reset confirmed" --store "D:\VUF_ORIGINAL_STORE"
 ```
 
 Offline verification: `tests/test_imagegen_v3_queue.py` (fake provider and
