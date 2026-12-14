@@ -137,6 +137,8 @@ class GenerationRequest:
             raise QueueError("prompt required (max %d characters)" % MAX_PROMPT_CHARS)
         if self.profile_id not in ROUTES:
             raise RoutingError("unknown game profile")
+        if isinstance(self.asset_key, str) and self.asset_key.lower() in FORBIDDEN_OUTPUT_PARTS:
+            raise QueueError("asset key collides with a reserved approved/final folder name")
         try:
             VisualRequest(self.profile_id, self.asset_key, self.style_version,
                           self.width, self.height, self.prompt).validate()
@@ -213,9 +215,14 @@ def atomic_write_new(dest: Path, data: bytes) -> str:
     return "WRITTEN"
 
 
-def _approved_active(catalog: AssetCatalog | None, profile: str, key: str):
-    if catalog is None:
-        return None
+def _require_catalog(catalog) -> None:
+    """The approved-asset guard is mandatory: no catalog, no enqueue/run/intake."""
+    if not isinstance(catalog, AssetCatalog):
+        raise QueueError("an initialized asset catalog is required (approved-asset guard)")
+
+
+def _approved_active(catalog: AssetCatalog, profile: str, key: str):
+    _require_catalog(catalog)
     return catalog.history(profile, key)["active_revision_id"]
 
 
@@ -257,7 +264,9 @@ class ImageGenQueue:
 
     @contextlib.contextmanager
     def run_lock(self):
-        self.root.mkdir(parents=True, exist_ok=True)
+        self._check_root()
+        if not self.db_path.is_file():
+            raise QueueError("queue missing: run init first")
         handle = open(self.lock_path, "a+b")
         try:
             handle.seek(0, 2)
@@ -295,7 +304,12 @@ class ImageGenQueue:
                         (*values.values(), request_hash))
 
     def _load(self, row) -> GenerationRequest:
-        request = GenerationRequest.from_dict(json.loads(row["request_json"]))
+        try:
+            request = GenerationRequest.from_dict(json.loads(row["request_json"]))
+        except (ValueError, TypeError) as exc:
+            if isinstance(exc, QueueError):
+                raise
+            raise QueueError("queued request JSON is corrupt") from None
         if request.request_hash() != row["request_hash"] or request.profile_id != row["profile"]:
             raise RoutingError("queued job integrity/routing mismatch")
         return request
@@ -308,9 +322,10 @@ class ImageGenQueue:
 
     # -- enqueue ---------------------------------------------------------
     def enqueue(self, request: GenerationRequest, *, route_profile: str,
-                catalog: AssetCatalog | None = None,
+                catalog: AssetCatalog,
                 max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> dict:
         load_route(route_profile)
+        _require_catalog(catalog)
         request.validate()
         if request.profile_id != route_profile:
             raise RoutingError("request profile %s does not match explicit route %s"
@@ -388,10 +403,11 @@ class ImageGenQueue:
                 outcomes.append({"request_hash": digest, "resolution": "REQUEUED"})
         return outcomes
 
-    def run(self, provider, *, route_profile: str, max_jobs: int = 10,
-            catalog: AssetCatalog | None = None) -> dict:
+    def run(self, provider, *, route_profile: str, catalog: AssetCatalog,
+            max_jobs: int = 10) -> dict:
         """Process PENDING jobs for exactly one explicitly routed profile."""
         load_route(route_profile)
+        _require_catalog(catalog)
         if type(max_jobs) is not int or not 1 <= max_jobs <= MAX_JOBS_PER_RUN:
             raise QueueError("max_jobs must be 1..%d" % MAX_JOBS_PER_RUN)
         summary = {"profile": route_profile, "generated": 0, "failed": 0, "requeued": 0,
@@ -428,7 +444,12 @@ class ImageGenQueue:
             self._update(digest, status="REFUSED_APPROVED_EXISTS", last_error=ApprovedAssetError.code)
             summary["refused_approved"] += 1
             return None
-        path = self.output_path(request.profile_id, request.asset_key, digest)
+        try:
+            path = self.output_path(request.profile_id, request.asset_key, digest)
+        except QueueError as exc:
+            self._update(digest, status="FAILED", last_error=exc.code)
+            summary["failed"] += 1
+            return None
         attempts = row["attempts"]
         while attempts < row["max_attempts"]:
             attempts += 1
@@ -438,10 +459,17 @@ class ImageGenQueue:
                 data = self._validated_png(request, provider.generate(request, digest))
             except ProviderError as exc:
                 if not exc.retryable:
-                    # Provider unavailable: stop safely, do not consume the attempt.
-                    self._update(digest, status="PENDING", attempts=attempts - 1,
-                                 last_error=exc.code)
-                    summary["requeued"] += 1
+                    # Provider unavailable: stop safely. The attempt is refunded only
+                    # when the generation command never ran (hard bound on CLI calls).
+                    charged = attempts if exc.attempt_consumed else attempts - 1
+                    if charged >= row["max_attempts"]:
+                        self._update(digest, status="FAILED", attempts=charged,
+                                     last_error=exc.code)
+                        summary["failed"] += 1
+                    else:
+                        self._update(digest, status="PENDING", attempts=charged,
+                                     last_error=exc.code)
+                        summary["requeued"] += 1
                     return exc.code
                 self._update(digest, status="PENDING", last_error=exc.code)
                 continue
@@ -468,6 +496,7 @@ class ImageGenQueue:
                provider_id: str = "codex_cli_chatgpt") -> list[dict]:
         """Append GENERATED drafts as PENDING catalog candidates (never approved)."""
         load_route(route_profile)
+        _require_catalog(catalog)
         if rights not in ("original", "licensed"):
             raise QueueError("owner must declare rights as original or licensed")
         results = []
@@ -482,8 +511,12 @@ class ImageGenQueue:
 
     def _intake_one(self, catalog, row, rights, provider_id) -> dict:
         digest = row["request_hash"]
-        request = self._load(row)
-        path = self.output_path(request.profile_id, request.asset_key, digest)
+        try:
+            request = self._load(row)
+            path = self.output_path(request.profile_id, request.asset_key, digest)
+        except QueueError as exc:
+            self._update(digest, status="FAILED", last_error=exc.code)
+            return {"request_hash": digest, "status": "FAILED"}
         if (row["output_relpath"] != path.relative_to(self.root).as_posix()
                 or not path.is_file() or path.is_symlink()
                 or hashlib.sha256(path.read_bytes()).hexdigest() != row["output_sha256"]):
@@ -535,11 +568,11 @@ def main(argv=None) -> int:
     enq = sub.add_parser("enqueue")
     enq.add_argument("--profile", required=True)
     enq.add_argument("--request-json", type=Path, required=True)
-    enq.add_argument("--store", type=Path)
+    enq.add_argument("--store", type=Path, required=True)
     run = sub.add_parser("run", help="LIVE: invokes the owner's local Codex CLI")
     run.add_argument("--profile", required=True)
     run.add_argument("--max-jobs", type=int, default=1)
-    run.add_argument("--store", type=Path)
+    run.add_argument("--store", type=Path, required=True)
     run.add_argument("--codex-cli")
     intake = sub.add_parser("intake")
     intake.add_argument("--profile", required=True)
@@ -555,13 +588,13 @@ def main(argv=None) -> int:
             result = queue.summary()
         elif args.command == "enqueue":
             data = json.loads(args.request_json.read_text(encoding="utf-8"))
-            catalog = AssetCatalog(args.store) if args.store else None
+            catalog = AssetCatalog(args.store)
             result = queue.enqueue(GenerationRequest.from_dict(data),
                                    route_profile=args.profile, catalog=catalog)
         elif args.command == "run":
             from factory.asset_generator.codex_provider import CodexCliProvider
             provider = CodexCliProvider(args.codex_cli, log_dir=queue.logs)
-            catalog = AssetCatalog(args.store) if args.store else None
+            catalog = AssetCatalog(args.store)
             result = queue.run(provider, route_profile=args.profile,
                                max_jobs=args.max_jobs, catalog=catalog)
         else:

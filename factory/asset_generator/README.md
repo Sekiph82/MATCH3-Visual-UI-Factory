@@ -108,13 +108,16 @@ external folder outside this checkout) for all five profiles:
 * every `enqueue`/`run`/`intake` names an explicit target profile, which must
   equal the request profile and resolve to `games/<slug>/profile.json`;
 * bounded retries (default 2, hard cap 5); quota/auth/CLI stops do not
-  consume attempts; one global run lock; interrupted runs are reconciled
+  consume attempts
+  unless the generation command actually ran (then the attempt is charged,
+  so CLI calls stay hard-bounded across runs); one global run lock; interrupted runs are reconciled
   (complete outputs adopted, others requeued within the bound);
 * drafts are written atomically (temp file, then no-replace link/rename) to
   `drafts/<profile>/<asset_key>/<request_sha256>.png`; existing files are
   never overwritten;
 * keys with an approved active catalog revision are refused at enqueue, run
-  and intake time;
+  and intake time (the catalog `--store` is mandatory for all three); keys
+  named `approved`/`final`/`masters` are rejected;
 * `intake` appends drafts to the existing VF-02 catalog through
   `AssetCatalog.ingest` as **pending CANDIDATE** revisions. The owner must
   declare rights (`original`/`licensed`) and still approve each revision.

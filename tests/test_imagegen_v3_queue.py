@@ -82,15 +82,15 @@ class QueueTestBase(unittest.TestCase):
 class RoutingTests(QueueTestBase):
     def test_wrong_project_route_rejected_and_nothing_queued(self):
         with self.assertRaises(RoutingError):
-            self.queue.enqueue(req("Wonder_Pop"), route_profile="Coral_Rescue")
+            self.queue.enqueue(req("Wonder_Pop"), catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(self.rows(), 0)
 
     def test_non_match3_or_unknown_route_rejected(self):
         for bad in ("Scrubbots", "coral_rescue", "", None, "MATCH3_ENGINE"):
             with self.assertRaises(RoutingError):
-                self.queue.enqueue(req(), route_profile=bad)
+                self.queue.enqueue(req(), catalog=self.catalog, route_profile=bad)
             with self.assertRaises(RoutingError):
-                self.queue.run(FakeProvider(), route_profile=bad)
+                self.queue.run(FakeProvider(), catalog=self.catalog, route_profile=bad)
         with self.assertRaises(RoutingError):
             req(profile="Scrubbots").validate()
         self.assertEqual(self.rows(), 0)
@@ -103,10 +103,10 @@ class RoutingTests(QueueTestBase):
             self.assertFalse(route["production_export_enabled"])
 
     def test_run_only_processes_explicitly_routed_profile(self):
-        coral = self.queue.enqueue(req("Coral_Rescue"), route_profile="Coral_Rescue")
-        wonder = self.queue.enqueue(req("Wonder_Pop"), route_profile="Wonder_Pop")
+        coral = self.queue.enqueue(req("Coral_Rescue"), catalog=self.catalog, route_profile="Coral_Rescue")
+        wonder = self.queue.enqueue(req("Wonder_Pop"), catalog=self.catalog, route_profile="Wonder_Pop")
         fake = FakeProvider()
-        summary = self.queue.run(fake, route_profile="Coral_Rescue")
+        summary = self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(summary["generated"], 1)
         self.assertEqual([c[0] for c in fake.calls], ["Coral_Rescue"])
         self.assertEqual(self.queue.get(coral["request_hash"])["status"], "GENERATED")
@@ -115,13 +115,13 @@ class RoutingTests(QueueTestBase):
         self.assertTrue(rel.startswith("drafts/Coral_Rescue/tile.shell/"))
 
     def test_tampered_job_profile_is_rejected_before_provider_call(self):
-        job = self.queue.enqueue(req("Coral_Rescue"), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req("Coral_Rescue"), catalog=self.catalog, route_profile="Coral_Rescue")
         with closing(sqlite3.connect(str(self.queue.db_path))) as con, con:
             data = json.loads(con.execute("SELECT request_json FROM jobs").fetchone()[0])
             data["profile_id"] = "Wonder_Pop"
             con.execute("UPDATE jobs SET request_json=?", (json.dumps(data),))
         fake = FakeProvider()
-        summary = self.queue.run(fake, route_profile="Coral_Rescue")
+        summary = self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(fake.calls, [])
         self.assertEqual(summary["failed"], 1)
         row = self.queue.get(job["request_hash"])
@@ -129,9 +129,9 @@ class RoutingTests(QueueTestBase):
 
     def test_end_to_end_all_five_profiles_land_as_pending_candidates(self):
         for profile in FIVE:
-            self.queue.enqueue(req(profile, key="hud.badge"), route_profile=profile)
+            self.queue.enqueue(req(profile, key="hud.badge"), catalog=self.catalog, route_profile=profile)
         for profile in FIVE:
-            self.assertEqual(self.queue.run(FakeProvider(), route_profile=profile)["generated"], 1)
+            self.assertEqual(self.queue.run(FakeProvider(), catalog=self.catalog, route_profile=profile)["generated"], 1)
             out = self.queue.intake(self.catalog, route_profile=profile, rights="original")
             self.assertEqual([r["status"] for r in out], ["INTAKEN"])
         report = self.catalog.portfolio_report()
@@ -147,8 +147,8 @@ class RoutingTests(QueueTestBase):
 
 class DedupTests(QueueTestBase):
     def test_exact_duplicate_request_is_idempotent(self):
-        first = self.queue.enqueue(req(), route_profile="Coral_Rescue")
-        second = self.queue.enqueue(req(), route_profile="Coral_Rescue")
+        first = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
+        second = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertFalse(first["deduplicated"])
         self.assertTrue(second["deduplicated"])
         self.assertEqual(first["request_hash"], second["request_hash"])
@@ -166,12 +166,12 @@ class DedupTests(QueueTestBase):
         self.assertEqual(round_trip.request_hash(), base.request_hash())
 
     def test_generated_duplicate_not_regenerated(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
         fake = FakeProvider()
-        self.queue.run(fake, route_profile="Coral_Rescue")
-        again = self.queue.enqueue(req(), route_profile="Coral_Rescue")
+        self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
+        again = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual((again["deduplicated"], again["status"]), (True, "GENERATED"))
-        self.queue.run(fake, route_profile="Coral_Rescue")
+        self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(len(fake.calls), 1)
         self.assertEqual(again["request_hash"], job["request_hash"])
 
@@ -184,51 +184,51 @@ class DedupTests(QueueTestBase):
 
 class RetryAndFailureTests(QueueTestBase):
     def test_transient_failure_then_success_within_bound(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
         fake = FakeProvider([ProviderTransientError("hiccup")])
-        summary = self.queue.run(fake, route_profile="Coral_Rescue")
+        summary = self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
         row = self.queue.get(job["request_hash"])
         self.assertEqual((row["status"], row["attempts"]), ("GENERATED", 2))
         self.assertEqual(summary["provider_calls"], 2)
 
     def test_retries_are_bounded_and_failed_job_not_retried(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue", max_attempts=3)
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue", max_attempts=3)
         fake = FakeProvider([ProviderTransientError("x")] * 10)
-        summary = self.queue.run(fake, route_profile="Coral_Rescue")
+        summary = self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(len(fake.calls), 3)
         self.assertEqual(summary["failed"], 1)
         row = self.queue.get(job["request_hash"])
         self.assertEqual((row["status"], row["attempts"], row["last_error"]),
                          ("FAILED", 3, "PROVIDER_TRANSIENT"))
-        self.queue.run(fake, route_profile="Coral_Rescue")
+        self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(len(fake.calls), 3)
 
     def test_max_attempts_hard_cap(self):
         for bad in (0, 6, 100, "2"):
             with self.assertRaises(QueueError):
-                self.queue.enqueue(req(), route_profile="Coral_Rescue", max_attempts=bad)
+                self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue", max_attempts=bad)
 
     def test_invalid_outputs_count_as_bounded_attempts(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
         fake = FakeProvider([b"not a png", png(8, 8)])
-        self.queue.run(fake, route_profile="Coral_Rescue")
+        self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
         row = self.queue.get(job["request_hash"])
         self.assertEqual((row["status"], row["last_error"]), ("FAILED", "PROVIDER_OUTPUT_INVALID"))
         self.assertFalse(any(self.queue.drafts.rglob("*.png")))
 
     def test_require_alpha_rejects_opaque_output(self):
-        job = self.queue.enqueue(req(require_alpha=True), route_profile="Coral_Rescue",
+        job = self.queue.enqueue(req(require_alpha=True), catalog=self.catalog, route_profile="Coral_Rescue",
                                  max_attempts=2)
         fake = FakeProvider([png(alpha=255), png(alpha=0)])
-        self.queue.run(fake, route_profile="Coral_Rescue")
+        self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
         row = self.queue.get(job["request_hash"])
         self.assertEqual((row["status"], row["attempts"]), ("GENERATED", 2))
 
     def test_quota_exhaustion_stops_run_without_consuming_attempt(self):
-        a = self.queue.enqueue(req(key="tile.a"), route_profile="Coral_Rescue")
-        b = self.queue.enqueue(req(key="tile.b"), route_profile="Coral_Rescue")
+        a = self.queue.enqueue(req(key="tile.a"), catalog=self.catalog, route_profile="Coral_Rescue")
+        b = self.queue.enqueue(req(key="tile.b"), catalog=self.catalog, route_profile="Coral_Rescue")
         fake = FakeProvider([QuotaExhaustedError("usage limit reached")])
-        summary = self.queue.run(fake, route_profile="Coral_Rescue")
+        summary = self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(summary["stopped_reason"], "QUOTA_EXHAUSTED")
         self.assertEqual(len(fake.calls), 1)
         for job in (a, b):
@@ -236,50 +236,111 @@ class RetryAndFailureTests(QueueTestBase):
             self.assertEqual((row["status"], row["attempts"]), ("PENDING", 0))
         self.assertEqual(self.queue.get(a["request_hash"])["last_error"], "QUOTA_EXHAUSTED")
         # Owner restores quota later: the same queue resumes.
-        self.assertEqual(self.queue.run(FakeProvider(), route_profile="Coral_Rescue")["generated"], 2)
+        self.assertEqual(self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Coral_Rescue")["generated"], 2)
 
     def test_missing_cli_or_auth_at_preflight_changes_nothing(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
         for error in (CliUnavailableError("no cli"), AuthUnavailableError("no auth"),
                       QuotaExhaustedError("quota")):
             fake = FakeProvider(preflight_error=error)
-            summary = self.queue.run(fake, route_profile="Coral_Rescue")
+            summary = self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
             self.assertEqual(summary["stopped_reason"], error.code)
             self.assertEqual(fake.calls, [])
             row = self.queue.get(job["request_hash"])
             self.assertEqual((row["status"], row["attempts"]), ("PENDING", 0))
 
     def test_auth_lost_mid_run_stops_safely(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
         summary = self.queue.run(FakeProvider([AuthUnavailableError("401")]),
-                                 route_profile="Coral_Rescue")
+                                 catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(summary["stopped_reason"], "AUTH_UNAVAILABLE")
         self.assertEqual(self.queue.get(job["request_hash"])["status"], "PENDING")
 
 
+class QaRegressionTests(QueueTestBase):
+    """Regression tests for independent QA findings on 9bbd167."""
+
+    def _insert_raw(self, key, request_json):
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        with closing(sqlite3.connect(str(self.queue.db_path))) as con, con:
+            con.execute(
+                """INSERT INTO jobs (request_hash, profile, asset_key, request_json, status,
+                attempts, max_attempts, created_utc, updated_utc)
+                VALUES (?, 'Coral_Rescue', ?, ?, 'PENDING', 0, 2, '0000', '0000')""",
+                (digest, key, request_json))
+        return digest
+
+    def test_reserved_folder_keys_rejected_at_enqueue(self):
+        for key in ("approved", "final", "masters"):
+            with self.assertRaises(QueueError):
+                self.queue.enqueue(req(key=key), catalog=self.catalog,
+                                   route_profile="Coral_Rescue")
+        self.assertEqual(self.rows(), 0)
+
+    def test_bad_legacy_rows_fail_without_blocking_profile_queue(self):
+        reserved = self._insert_raw("approved", json.dumps(req(key="approved").canonical()))
+        corrupt = self._insert_raw("tile.corrupt", "{not json")
+        good = self.queue.enqueue(req(key="tile.good"), catalog=self.catalog,
+                                  route_profile="Coral_Rescue")
+        fake = FakeProvider()
+        summary = self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
+        self.assertEqual(self.queue.get(reserved)["status"], "FAILED")
+        self.assertEqual(self.queue.get(corrupt)["status"], "FAILED")
+        self.assertEqual(self.queue.get(good["request_hash"])["status"], "GENERATED")
+        self.assertEqual((summary["generated"], len(fake.calls)), (1, 1))
+
+    def test_catalog_guard_is_mandatory(self):
+        with self.assertRaises(QueueError):
+            self.queue.enqueue(req(), catalog=None, route_profile="Coral_Rescue")
+        with self.assertRaises(QueueError):
+            self.queue.run(FakeProvider(), catalog=None, route_profile="Coral_Rescue")
+        with self.assertRaises(QueueError):
+            self.queue.intake(None, route_profile="Coral_Rescue", rights="original")
+        with self.assertRaises(TypeError):
+            self.queue.run(FakeProvider(), route_profile="Coral_Rescue")
+        self.assertEqual(self.rows(), 0)
+
+    def test_consumed_quota_errors_are_bounded_across_runs(self):
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue",
+                                 max_attempts=2)
+        fake = FakeProvider([QuotaExhaustedError("q", attempt_consumed=True)] * 10)
+        for _ in range(5):
+            self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
+        self.assertEqual(len(fake.calls), 2)
+        row = self.queue.get(job["request_hash"])
+        self.assertEqual((row["status"], row["attempts"]), ("FAILED", 2))
+
+    def test_lock_not_created_for_rejected_root(self):
+        bad = ImageGenQueue(ROOT / "tests" / "_should_not_exist_lock")
+        with self.assertRaises(QueueError):
+            with bad.run_lock():
+                pass
+        self.assertFalse((ROOT / "tests" / "_should_not_exist_lock").exists())
+
+
 class ResumeTests(QueueTestBase):
     def test_interrupt_during_provider_call_is_requeued_and_resumed(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue", max_attempts=2)
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue", max_attempts=2)
         with self.assertRaises(KeyboardInterrupt):
-            self.queue.run(FakeProvider([KeyboardInterrupt()]), route_profile="Coral_Rescue")
+            self.queue.run(FakeProvider([KeyboardInterrupt()]), catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(self.queue.get(job["request_hash"])["status"], "RUNNING")
-        summary = self.queue.run(FakeProvider(), route_profile="Coral_Rescue")
+        summary = self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(summary["reconciled"][0]["resolution"], "REQUEUED")
         row = self.queue.get(job["request_hash"])
         self.assertEqual((row["status"], row["attempts"]), ("GENERATED", 2))
 
     def test_interrupt_after_atomic_write_adopts_output_without_regeneration(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
         original = self.queue._mark_generated
 
         def crash(*args, **kwargs):
             raise KeyboardInterrupt()
         self.queue._mark_generated = crash
         with self.assertRaises(KeyboardInterrupt):
-            self.queue.run(FakeProvider(), route_profile="Coral_Rescue")
+            self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Coral_Rescue")
         self.queue._mark_generated = original
         fake = FakeProvider()
-        summary = self.queue.run(fake, route_profile="Coral_Rescue")
+        summary = self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(fake.calls, [])
         self.assertEqual(summary["reconciled"][0]["resolution"], "ADOPTED_OUTPUT")
         row = self.queue.get(job["request_hash"])
@@ -288,23 +349,23 @@ class ResumeTests(QueueTestBase):
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), row["output_sha256"])
 
     def test_interrupt_with_exhausted_attempts_fails_closed(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue", max_attempts=1)
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue", max_attempts=1)
         with self.assertRaises(KeyboardInterrupt):
-            self.queue.run(FakeProvider([KeyboardInterrupt()]), route_profile="Coral_Rescue")
+            self.queue.run(FakeProvider([KeyboardInterrupt()]), catalog=self.catalog, route_profile="Coral_Rescue")
         fake = FakeProvider()
-        self.queue.run(fake, route_profile="Coral_Rescue")
+        self.queue.run(fake, catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(fake.calls, [])
         self.assertEqual(self.queue.get(job["request_hash"])["status"], "FAILED")
 
     def test_single_shared_run_lock(self):
-        self.queue.enqueue(req(), route_profile="Coral_Rescue")
+        self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
         with self.queue.run_lock():
             with self.assertRaises(QueueBusyError):
-                self.queue.run(FakeProvider(), route_profile="Wonder_Pop")
+                self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Wonder_Pop")
             other = ImageGenQueue(self.queue.root)
             with self.assertRaises(QueueBusyError):
                 other.intake(self.catalog, route_profile="Coral_Rescue", rights="original")
-        self.assertEqual(self.queue.run(FakeProvider(), route_profile="Coral_Rescue")["generated"], 1)
+        self.assertEqual(self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Coral_Rescue")["generated"], 1)
 
 
 class ApprovedAssetProtectionTests(QueueTestBase):
@@ -331,8 +392,8 @@ class ApprovedAssetProtectionTests(QueueTestBase):
         self.assertEqual(self.catalog.history("Coral_Rescue", "tile.shell")["active_revision_id"], active)
 
     def test_intake_refuses_when_approval_arrives_after_generation(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue")
-        self.queue.run(FakeProvider(), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
+        self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Coral_Rescue")
         active = self._approve("Coral_Rescue", "tile.shell")
         out = self.queue.intake(self.catalog, route_profile="Coral_Rescue", rights="original")
         self.assertEqual(out[0]["status"], "REFUSED_APPROVED_EXISTS")
@@ -350,19 +411,19 @@ class ApprovedAssetProtectionTests(QueueTestBase):
         self.assertEqual(sorted(p.name for p in dest.parent.iterdir()), ["a.png"])
 
     def test_foreign_file_at_output_path_is_preserved(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
         path = self.queue.output_path("Coral_Rescue", "tile.shell", job["request_hash"])
         path.parent.mkdir(parents=True)
         path.write_bytes(b"owner file")
-        summary = self.queue.run(FakeProvider(), route_profile="Coral_Rescue")
+        summary = self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Coral_Rescue")
         self.assertEqual(summary["failed"], 1)
         self.assertEqual(path.read_bytes(), b"owner file")
 
 
 class IntakeBridgeTests(QueueTestBase):
     def test_intake_creates_pending_candidate_never_approved(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue")
-        self.queue.run(FakeProvider(), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
+        self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Coral_Rescue")
         out = self.queue.intake(self.catalog, route_profile="Coral_Rescue", rights="original")
         self.assertEqual(out[0]["catalog_stage"], "CANDIDATE")
         self.assertEqual(out[0]["owner_approval"], "REQUIRED")
@@ -378,8 +439,8 @@ class IntakeBridgeTests(QueueTestBase):
                                            rights="original"), [])
 
     def test_intake_crash_after_ingest_does_not_duplicate_revision(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue")
-        self.queue.run(FakeProvider(), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
+        self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Coral_Rescue")
         self.catalog.ingest(self.queue.root / self.queue.get(job["request_hash"])["output_relpath"],
                             "Coral_Rescue", "tile.shell", "original", "pre-crash ingest")
         out = self.queue.intake(self.catalog, route_profile="Coral_Rescue", rights="original")
@@ -387,8 +448,8 @@ class IntakeBridgeTests(QueueTestBase):
         self.assertEqual(len(self.catalog.history("Coral_Rescue", "tile.shell")["revisions"]), 1)
 
     def test_intake_rejects_modified_draft(self):
-        job = self.queue.enqueue(req(), route_profile="Coral_Rescue")
-        self.queue.run(FakeProvider(), route_profile="Coral_Rescue")
+        job = self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
+        self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Coral_Rescue")
         path = self.queue.root / self.queue.get(job["request_hash"])["output_relpath"]
         path.write_bytes(png(red=1))
         out = self.queue.intake(self.catalog, route_profile="Coral_Rescue", rights="original")
@@ -402,9 +463,9 @@ class IntakeBridgeTests(QueueTestBase):
             self.queue.intake(self.catalog, route_profile="Scrubbots", rights="original")
 
     def test_summary_is_short_and_counts_by_profile(self):
-        self.queue.enqueue(req(), route_profile="Coral_Rescue")
-        self.queue.enqueue(req("Wonder_Pop"), route_profile="Wonder_Pop")
-        self.queue.run(FakeProvider(), route_profile="Coral_Rescue")
+        self.queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
+        self.queue.enqueue(req("Wonder_Pop"), catalog=self.catalog, route_profile="Wonder_Pop")
+        self.queue.run(FakeProvider(), catalog=self.catalog, route_profile="Coral_Rescue")
         s = self.queue.summary()
         self.assertEqual(s["counts"]["Coral_Rescue"]["GENERATED"], 1)
         self.assertEqual(s["counts"]["Wonder_Pop"]["PENDING"], 1)
@@ -434,6 +495,8 @@ class CodexAdapterTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.logs = Path(self.tmp.name) / "logs"
+        self.catalog = AssetCatalog(Path(self.tmp.name) / "store")
+        self.catalog.init()
 
     def provider(self, **kw):
         which = kw.pop("which", which_only("codex.exe"))
@@ -488,15 +551,39 @@ class CodexAdapterTests(unittest.TestCase):
 
     def test_quota_auth_and_generic_failures_classified(self):
         cases = [("ERROR: You've hit your usage limit. " + SECRET, QuotaExhaustedError),
-                 ("HTTP 429 Too Many Requests", QuotaExhaustedError),
-                 ("401 Unauthorized: token expired", AuthUnavailableError),
-                 ("segfault in renderer", ProviderTransientError)]
+                 ("Error: HTTP 429 Too Many Requests", QuotaExhaustedError),
+                 ('{"type":"error","message":"You have hit your usage limit"}',
+                  QuotaExhaustedError),
+                 ("error: 401 Unauthorized: token expired", AuthUnavailableError),
+                 ("segfault in renderer", ProviderTransientError),
+                 # Prompt echo / usage events are not error lines: never quota/auth.
+                 ('{"type":"item.completed","text":"usage limit reached; 401; 429"}\n'
+                  '{"type":"turn.completed","usage":{"input_tokens":429,"output_tokens":401}}',
+                  ProviderTransientError)]
         for output, error in cases:
             p = self.provider(runner=fake_cli(exec_rc=1, exec_out=output, write_png=False))
             with self.assertRaises(error) as ctx:
                 p.generate(req(), "b" * 64)
             self.assertNotIn(SECRET, str(ctx.exception))
             self.assertEqual(ctx.exception.retryable, error is ProviderTransientError)
+            self.assertTrue(ctx.exception.attempt_consumed)
+
+    def test_missing_cli_does_not_consume_attempt(self):
+        p = self.provider(which=lambda name: None, runner=fake_cli())
+        with self.assertRaises(CliUnavailableError) as ctx:
+            p.generate(req(), "e" * 64)
+        self.assertFalse(ctx.exception.attempt_consumed)
+
+    def test_other_credentials_stripped_and_redacted(self):
+        seen = []
+        env = {"PATH": "x", "GH_TOKEN": "ghp_" + "A" * 36, "MY_SERVICE_SECRET": "v",
+               "AWS_SECRET_ACCESS_KEY": "w", "USERPROFILE": "C:/Users/test"}
+        p = self.provider(runner=fake_cli(seen=seen), base_env=env)
+        p.preflight()
+        self.assertEqual(set(seen[0][2]), {"PATH", "USERPROFILE"})
+        text = redact("gh ghp_%s pat github_pat_%s aws AKIA%s" % ("A" * 36, "B" * 40, "C" * 16))
+        for leaked in ("A" * 36, "B" * 40, "AKIA" + "C" * 16):
+            self.assertNotIn(leaked, text)
 
     def test_success_exit_without_png_is_output_error(self):
         p = self.provider(runner=fake_cli(write_png=False))
@@ -516,9 +603,9 @@ class CodexAdapterTests(unittest.TestCase):
         # Through the queue: a failing provider leaves only typed codes in SQLite.
         base = Path(self.tmp.name)
         queue = ImageGenQueue(base / "q").init()
-        queue.enqueue(req(), route_profile="Coral_Rescue")
+        queue.enqueue(req(), catalog=self.catalog, route_profile="Coral_Rescue")
         failing = self.provider(runner=fake_cli(exec_rc=3, exec_out=noisy, write_png=False))
-        queue.run(failing, route_profile="Coral_Rescue")
+        queue.run(failing, catalog=self.catalog, route_profile="Coral_Rescue")
         raw = queue.db_path.read_bytes()
         self.assertNotIn(SECRET.encode(), raw)
         self.assertNotIn(b"abcdefghijklmnop", raw)

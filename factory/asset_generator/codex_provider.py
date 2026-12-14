@@ -16,6 +16,7 @@ Python 3.11+ standard library only.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -32,25 +33,65 @@ STRIPPED_ENV = frozenset((
     "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE",
     "OPENAI_ORG_ID", "OPENAI_ORGANIZATION", "OPENAI_PROJECT_ID", "CODEX_HOME",
     "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT",
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_PAT",
+    "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "CLOUDFLARE_API_TOKEN", "CF_API_TOKEN", "NPM_TOKEN",
 ))
+# Any other variable whose NAME looks credential-like is also dropped.
+_SECRET_ENV_NAME = re.compile(r"(?i)(token|secret|password|api[_-]?key|credential)")
 MAX_EXCERPT = 240
 DEFAULT_TIMEOUT_S = 1200
 
 _SECRET_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
     re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-~+/=]{8,}"),
     re.compile(r"eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}"),
     re.compile(r"(?i)(\"?(?:access|refresh|id)_token\"?\s*[:=]\s*\"?)[^\s\",}]+"),
     re.compile(r"(?i)((?:api[_-]?key|authorization|password|secret)\"?\s*[:=]\s*\"?)[^\s\",}]+"),
 )
+# Phrases only (no bare status numbers) and only matched against error lines,
+# so token counts/ids in the JSON event stream cannot be misread as quota/auth.
 _QUOTA = re.compile(
     r"(?i)(usage limit|rate[ _-]?limit(?:ed| reached| exceeded)|insufficient_quota|"
-    r"quota (?:exceeded|exhausted|reached)|too many requests|\b429\b|limit reached)")
+    r"quota (?:exceeded|exhausted|reached)|too many requests)")
 _AUTH = re.compile(
     r"(?i)(not logged in|login required|please (?:log|sign) ?in|unauthori[sz]ed|"
-    r"\b401\b|authentication (?:failed|required)|token (?:expired|invalid))")
+    r"authentication (?:failed|required)|token (?:expired|invalid))")
 _CHATGPT_LOGIN = re.compile(r"(?i)logged in (?:using|with|via) chatgpt")
 _APIKEY_LOGIN = re.compile(r"(?i)logged in (?:using|with|via) (?:an )?api[ _-]?key")
+
+
+def _error_text(output: str) -> str:
+    """Keep only error-bearing lines of `codex exec --json` output.
+
+    JSON events count only when their type/key mentions an error; plain-text
+    lines count only when they mention error/fail. Prompt echoes and usage
+    events are therefore ignored by the quota/auth classifier.
+    """
+    keep = []
+    for line in (output or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{"):
+            try:
+                event = json.loads(stripped)
+            except ValueError:
+                event = None
+            if isinstance(event, dict):
+                msg = event.get("msg")
+                kind = str(event.get("type", ""))
+                if isinstance(msg, dict):
+                    kind += " " + str(msg.get("type", ""))
+                if "error" in kind.lower() or "error" in event:
+                    keep.append(stripped)
+                continue
+        if re.search(r"(?i)error|fail", stripped):
+            keep.append(stripped)
+    return "\n".join(keep)
 
 
 def redact(text: str) -> str:
@@ -71,12 +112,17 @@ def _excerpt(text: str) -> str:
 
 
 class ProviderError(RuntimeError):
-    """Typed provider failure. ``retryable`` False means: stop the whole run."""
+    """Typed provider failure. ``retryable`` False means: stop the whole run.
+
+    ``attempt_consumed`` is True when the generation command actually ran, so the
+    queue charges the attempt even for non-retryable stops (hard call bound).
+    """
     code = "PROVIDER_ERROR"
     retryable = False
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, *, attempt_consumed: bool = False):
         super().__init__(redact(message))
+        self.attempt_consumed = bool(attempt_consumed)
 
 
 class CliUnavailableError(ProviderError):
@@ -128,7 +174,7 @@ def _default_runner(args: Sequence[str], stdin: Optional[bytes], env: dict,
 def sanitized_env(base: Optional[dict] = None) -> dict:
     env = dict(os.environ if base is None else base)
     for key in list(env):
-        if key.upper() in STRIPPED_ENV:
+        if key.upper() in STRIPPED_ENV or _SECRET_ENV_NAME.search(key):
             env.pop(key)
     return env
 
@@ -193,13 +239,16 @@ class CodexCliProvider:
 
     # -- generation ------------------------------------------------------
     def _classify_failure(self, result: RunResult) -> ProviderError:
-        text = result.output or ""
-        if _QUOTA.search(text):
-            return QuotaExhaustedError("Codex usage/quota exhausted: " + _excerpt(text))
-        if _AUTH.search(text):
-            return AuthUnavailableError("Codex authentication failed: " + _excerpt(text))
+        errors = _error_text(result.output or "")
+        if _QUOTA.search(errors):
+            return QuotaExhaustedError("Codex usage/quota exhausted: " + _excerpt(errors),
+                                       attempt_consumed=True)
+        if _AUTH.search(errors):
+            return AuthUnavailableError("Codex authentication failed: " + _excerpt(errors),
+                                        attempt_consumed=True)
         return ProviderTransientError(
-            "Codex exited %d: %s" % (result.returncode, _excerpt(text)))
+            "Codex exited %d: %s" % (result.returncode, _excerpt(errors)),
+            attempt_consumed=True)
 
     def _write_log(self, request_hash: str, text: str) -> None:
         if self._log_dir is None:
@@ -232,13 +281,20 @@ class CodexCliProvider:
                 "-a", "never", "exec", "--ephemeral", "--skip-git-repo-check",
                 "--sandbox", "workspace-write", "--json", "-C", work, "-",
             ]
-            result = self._run(args, self.build_prompt(request).encode("utf-8"))
+            try:
+                result = self._run(args, self.build_prompt(request).encode("utf-8"))
+            except ProviderError as exc:
+                # A launch failure never reached Codex; a timeout did.
+                exc.attempt_consumed = not isinstance(exc, CliUnavailableError)
+                raise
             self._write_log(request_hash, result.output or "")
             produced = Path(work) / "result.png"
             if result.returncode != 0:
                 raise self._classify_failure(result)
             if not produced.is_file() or produced.is_symlink():
-                if _QUOTA.search(result.output or ""):
-                    raise QuotaExhaustedError("Codex usage/quota exhausted (no output)")
-                raise ProviderOutputError("Codex finished without result.png")
+                if _QUOTA.search(_error_text(result.output or "")):
+                    raise QuotaExhaustedError("Codex usage/quota exhausted (no output)",
+                                              attempt_consumed=True)
+                raise ProviderOutputError("Codex finished without result.png",
+                                          attempt_consumed=True)
             return produced.read_bytes()
