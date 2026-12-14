@@ -980,6 +980,34 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertEqual(seen, [])
         self.assertEqual(CodexCliProvider.native_sizes, CODEX_NATIVE_SIZES)
 
+    def test_e2e_real_adapter_invalid_png_reviews_and_halts_queue(self):
+        """CodexCliProvider + fake CLI + queue: a wrong-size PNG is never retried."""
+        seen = []
+        base = Path(self.tmp.name)
+        queue = ImageGenQueue(base / "q-e2e").init()  # real native-size policy
+        a = queue.enqueue(R1024, catalog=self.catalog, route_profile="Coral_Rescue",
+                          max_attempts=3)
+        b = queue.enqueue(req(key="tile.b", width=1024, height=1024), catalog=self.catalog,
+                          route_profile="Coral_Rescue")
+        # fake_cli writes a 4x4 result.png for a 1024x1024 request.
+        p = self.provider(runner=fake_cli(seen=seen))
+        summary = queue.run(p, catalog=self.catalog, route_profile="Coral_Rescue")
+        exec_calls = [args for args, _stdin, _env in seen if "exec" in args]
+        self.assertEqual(len(exec_calls), 1)
+        self.assertEqual((summary["stopped_reason"], summary["needs_review"]),
+                         ("PROVIDER_OUTPUT_INVALID", 1))
+        row = queue.get(a["request_hash"])
+        self.assertEqual((row["status"], row["attempts"], row["last_error"]),
+                         ("NEEDS_REVIEW", 1, "PROVIDER_OUTPUT_INVALID"))
+        later = queue.get(b["request_hash"])
+        self.assertEqual((later["status"], later["attempts"]), ("PENDING", 0))
+        self.assertFalse(any(queue.drafts.rglob("*.png")))
+        # A second run does not revive the reviewed job; only the pending one is tried.
+        seen.clear()
+        queue.run(p, catalog=self.catalog, route_profile="Coral_Rescue")
+        self.assertEqual(queue.get(a["request_hash"])["status"], "NEEDS_REVIEW")
+        self.assertEqual(queue.get(a["request_hash"])["attempts"], 1)
+
     def test_secrets_never_reach_logs_errors_or_queue(self):
         noisy = ('{"access_token":"%s"} Authorization: Bearer abcdefghijklmnop %s '
                  'eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl' % (SECRET, SECRET))
