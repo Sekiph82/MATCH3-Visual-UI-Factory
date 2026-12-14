@@ -88,3 +88,49 @@ against the current Git SHA**. Last confirmed Windows results at earlier C004
 SHA `a4493cd8192b7c7744cc1e8c18034aae28492d9d` were 125 Python
 PASS, 7 Windows symlink SKIP, 13 Unity EditMode PASS. New batch code and
 19 tests must be run locally before anyone claims this functionality passed.
+
+## IMG-V3 | Local Codex ImageGen queue (code + offline tests only)
+
+`codex_provider.py` is an adapter around the owner's **local** Codex CLI
+(`codex-imagegen` preferred, native `codex`/`codex.exe` fallback; `.cmd`/
+`.bat`/`.ps1` shims are not launched). It accepts only a ChatGPT-session
+login: API-key login is refused, API keys/base URLs are stripped from the
+child environment, and there is **no paid API fallback**. Missing CLI,
+missing auth and exhausted quota raise typed non-retryable errors
+(`CLI_UNAVAILABLE`, `AUTH_UNAVAILABLE`, `QUOTA_EXHAUSTED`) that stop a run.
+All logs and error excerpts are redacted; the queue stores only error codes.
+
+`imagegen_queue.py` is the **one shared persistent queue** (SQLite in an
+external folder outside this checkout) for all five profiles:
+
+* each job key is the exact SHA-256 of the canonical request; re-enqueueing
+  the same request is a no-op (dedup);
+* every `enqueue`/`run`/`intake` names an explicit target profile, which must
+  equal the request profile and resolve to `games/<slug>/profile.json`;
+* bounded retries (default 2, hard cap 5); quota/auth/CLI stops do not
+  consume attempts; one global run lock; interrupted runs are reconciled
+  (complete outputs adopted, others requeued within the bound);
+* drafts are written atomically (temp file, then no-replace link/rename) to
+  `drafts/<profile>/<asset_key>/<request_sha256>.png`; existing files are
+  never overwritten;
+* keys with an approved active catalog revision are refused at enqueue, run
+  and intake time;
+* `intake` appends drafts to the existing VF-02 catalog through
+  `AssetCatalog.ingest` as **pending CANDIDATE** revisions. The owner must
+  declare rights (`original`/`licensed`) and still approve each revision.
+
+```powershell
+python -B factory/asset_generator/imagegen_queue.py --queue "D:\VUF_IMAGEGEN_QUEUE" init
+python -B factory/asset_generator/imagegen_queue.py --queue "D:\VUF_IMAGEGEN_QUEUE" enqueue --profile Coral_Rescue --request-json "D:\req.json" --store "D:\VUF_ORIGINAL_STORE"
+python -B factory/asset_generator/imagegen_queue.py --queue "D:\VUF_IMAGEGEN_QUEUE" status
+# LIVE (owner session/quota) - not run by builders:
+python -B factory/asset_generator/imagegen_queue.py --queue "D:\VUF_IMAGEGEN_QUEUE" run --profile Coral_Rescue --max-jobs 1 --store "D:\VUF_ORIGINAL_STORE"
+python -B factory/asset_generator/imagegen_queue.py --queue "D:\VUF_IMAGEGEN_QUEUE" intake --profile Coral_Rescue --store "D:\VUF_ORIGINAL_STORE" --rights original
+```
+
+Offline verification: `tests/test_imagegen_v3_queue.py` (fake provider and
+fake CLI runner only). **Live smoke test: BLOCKED** on the owner's
+ChatGPT session/quota and because `codex-imagegen` is not on PATH on the
+owner machine (only the native `codex` binary exists). The live CLI flag set
+(`exec --json -C <dir>`, `login status` wording) is unverified until that
+smoke test runs.
