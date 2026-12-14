@@ -7,8 +7,9 @@
   profile, which must equal the request's profile and resolve to one of the
   five ``games/<slug>/profile.json`` adapters. Anything else is rejected.
 * Bounded retries (default 2 attempts, hard cap 5). Missing CLI, missing auth
-  and exhausted quota are non-retryable: the run stops, the job stays PENDING
-  and the attempt is not consumed.
+  and exhausted quota are non-retryable: the run stops and the job stays
+  PENDING. The attempt is refunded only when the generation command never ran
+  (``ProviderError.attempt_consumed``), so CLI calls per job stay hard-bounded.
 * Outputs are written atomically (temp file in the same folder, then a
   no-replace link/rename). Existing files are never overwritten.
 * A global non-blocking run lock allows one runner at a time; an interrupted

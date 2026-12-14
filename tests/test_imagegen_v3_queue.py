@@ -260,8 +260,8 @@ class RetryAndFailureTests(QueueTestBase):
 class QaRegressionTests(QueueTestBase):
     """Regression tests for independent QA findings on 9bbd167."""
 
-    def _insert_raw(self, key, request_json):
-        digest = hashlib.sha256(key.encode()).hexdigest()
+    def _insert_raw(self, key, request_json, digest=None):
+        digest = digest or hashlib.sha256(key.encode()).hexdigest()
         with closing(sqlite3.connect(str(self.queue.db_path))) as con, con:
             con.execute(
                 """INSERT INTO jobs (request_hash, profile, asset_key, request_json, status,
@@ -278,7 +278,11 @@ class QaRegressionTests(QueueTestBase):
         self.assertEqual(self.rows(), 0)
 
     def test_bad_legacy_rows_fail_without_blocking_profile_queue(self):
-        reserved = self._insert_raw("approved", json.dumps(req(key="approved").canonical()))
+        legacy = GenerationRequest(**{k: v for k, v in req(key="approved").canonical().items()
+                                      if k != "schema_version"})
+        # Correct hash, so only the reserved-key check can reject this legacy row.
+        reserved = self._insert_raw("approved", json.dumps(legacy.canonical()),
+                                    digest=legacy.request_hash())
         corrupt = self._insert_raw("tile.corrupt", "{not json")
         good = self.queue.enqueue(req(key="tile.good"), catalog=self.catalog,
                                   route_profile="Coral_Rescue")
